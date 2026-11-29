@@ -98,6 +98,23 @@ class TestRefreshRemoteToken(unittest.TestCase):
         remote_client.update_thread.cancel()
         remote_client.update_thread = None
 
+    def test_keep_mqtt_refreshes_token_without_waking_the_car(self):
+        # GIVEN a remote client whose remote token was last refreshed hours ago
+        remote_client = get_remote_client()
+        remote_client.vehicles_list = ["VR3UHZKX"]
+        remote_client.remoteCredentials.last_update = datetime.now() - timedelta(seconds=KEEPALIVE_PERIOD)
+        remote_client.manager.post.return_value.json.return_value = {
+            "access_token": "new_access_token", "refresh_token": "new_refresh_token"}
+        remote_client.wakeup = MagicMock()
+
+        # WHEN the keepalive runs
+        remote_client._RemoteClient__keep_mqtt()
+        remote_client.update_thread.cancel()
+
+        # THEN the token chain is rotated and the car is left asleep
+        self.assertEqual(remote_client.remoteCredentials.refresh_token, "new_refresh_token")
+        remote_client.wakeup.assert_not_called()
+
     def test_otp_failure_is_contained_in_refresh(self):
         # GIVEN a remote client whose remote refresh token is broken and whose otp
         # session fails to produce a code (e.g. NOK:ERR1 from the inwebo server)

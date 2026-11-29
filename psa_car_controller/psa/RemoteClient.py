@@ -193,11 +193,13 @@ class RemoteClient:
             self.update_thread.join(timeout=TIMEOUT_IN_S)
 
     def __keep_mqtt(self):  # avoid token expiration
-        if len(self.vehicles_list) > 0:
-            try:
-                self.wakeup(self.vehicles_list[0].vin)
-            except Exception:
-                logger.exception("__keep_mqtt")
+        # the refresh only talks to the auth server; going through wakeup() also woke the car
+        # and triggered follow-up wakeups, just to get this refresh as a side effect
+        try:
+            if not self._refresh_remote_token():
+                logger.error("__keep_mqtt: remote token refresh failed")
+        except Exception:
+            logger.exception("__keep_mqtt")
         self.update_thread = threading.Timer(KEEPALIVE_PERIOD, self.__keep_mqtt)
         self.update_thread.daemon = True
         self.update_thread.start()

@@ -1,0 +1,52 @@
+import unittest
+from unittest.mock import Mock, patch
+
+from psa_car_controller.psa.setup import app_decoder
+
+
+class TestOpelSetup(unittest.TestCase):
+    def make_setup(self, profile):
+        with patch.object(app_decoder, "get_content_from_apk") as apk, \
+                patch.object(app_decoder.requests, "post") as post, \
+                patch.object(app_decoder, "PSAClient") as client:
+            apk.return_value.culture = "de_DE"
+            apk.return_value.site_code = "OP_DE_ESP"
+            apk.return_value.host_brandid_prod = "https://example.invalid"
+            apk.return_value.version = "1.56.0"
+            post.return_value.json.side_effect = [{"accessToken": "ticket"}, {"success": profile}]
+            client.return_value.manager.access_token = "oauth-token"
+            return app_decoder.InitialSetup("com.psa.mym.myopel", "email", "password", "DE")
+
+    @patch.object(app_decoder.requests, "get")
+    def test_missing_profile_id_is_resolved_after_oauth(self, get):
+        setup = self.make_setup({})
+        get.return_value.status_code = 200
+        get.return_value.json.return_value = [{"customer": "OV-ACNT123"}] * 2
+        setup.psacc.get_vehicles.return_value = []
+        # Stop at the next setup step after the resolved account has been saved.
+        with self.assertRaisesRegex(ValueError, "No vehicle"):
+            setup.connect("code")
+        setup.psacc.connect.assert_called_once_with("code")
+        self.assertEqual(get.call_args.kwargs["headers"]["Authorization"], "Bearer oauth-token")
+        self.assertEqual(setup.psacc.account_info.customer_id, "OP-ACNT123")
+        setup.psacc.save_config.assert_called_once()
+
+    @patch.object(app_decoder.requests, "get")
+    def test_existing_profile_id_skips_lookup(self, get):
+        setup = self.make_setup({"id": "ACNT123"})
+        setup.psacc.get_vehicles.return_value = []
+        with self.assertRaisesRegex(ValueError, "No vehicle"):
+            setup.connect("code")
+        self.assertEqual(setup.customer_id, "OP-ACNT123")
+        get.assert_not_called()
+
+    @patch.object(app_decoder.requests, "get")
+    def test_unusable_association_does_not_save_configuration(self, get):
+        for body in ([], [{}], [{"customer": "OV-ACNT1"}, {"customer": "OV-ACNT2"}]):
+            with self.subTest(body=body):
+                setup = self.make_setup({})
+                get.return_value = Mock(status_code=200)
+                get.return_value.json.return_value = body
+                with self.assertRaises(ValueError):
+                    setup.connect("code")
+                setup.psacc.save_config.assert_not_called()

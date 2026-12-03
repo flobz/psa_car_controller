@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 import json
 import logging
+import re
 import traceback
+import uuid
 
 import requests
 
@@ -75,7 +77,10 @@ class InitialSetup:
 
         # Psacc
         self.user_info = self.__fetch_user_info()
-        self.customer_id = BRAND[self.package_name]["brand_code"] + "-" + self.user_info["id"]
+        if self.package_name == "com.psa.mym.myopel" and not self.user_info.get("id"):
+            self.customer_id = None
+        else:
+            self.customer_id = BRAND[self.package_name]["brand_code"] + "-" + self.user_info["id"]
 
         self.psacc = PSAClient(None, self.client_id, self.client_secret,
                                None, self.customer_id, BRAND[self.package_name]["realm"],
@@ -114,8 +119,42 @@ class InitialSetup:
             raise ConnectionError(msg) from ex
         return res_dict
 
+    def _opel_association_customer(self):
+        response = requests.get(
+            "https://api.groupe-psa.com/applications/cvs/v4/mauv/car-associations",
+            params={"client_id": self.client_id, "locale": self.culture.replace("_", "-")},
+            headers={
+                "Authorization": "Bearer " + self.psacc.manager.access_token,
+                "x-introspect-realm": self.psacc.realm,
+                "x-transaction-id": str(uuid.uuid4()),
+                "Accept": "application/hal+json",
+                "User-Agent": "okhttp/4.8.0",
+            },
+            timeout=TIMEOUT_IN_S,
+            allow_redirects=False,
+        )
+        if response.status_code != 200:
+            raise ConnectionError(f"Vehicle association lookup returned HTTP {response.status_code}.")
+        rows = response.json()
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("No vehicle associations returned. Check vehicle pairing in myOpel.")
+        customers = set()
+        for row in rows:
+            customer = row.get("customer") if isinstance(row, dict) else None
+            if not isinstance(customer, str) or not re.fullmatch(r"(?:OP|OV)-ACNT[0-9]+", customer):
+                raise ValueError("Unrecognized Opel association customer format.")
+            # The controller stores OP and translates to OV for the remote service.
+            customers.add("OP-" + customer.split("-", 1)[1])
+        if len(customers) != 1:
+            raise ValueError("Vehicle associations returned multiple customer IDs.")
+        return customers.pop()
+
     def connect(self, code, config_prefix=""):
         self.psacc.connect(code)
+        if self.customer_id is None:
+            self.customer_id = self._opel_association_customer()
+            self.psacc.customer_id = self.customer_id
+            self.psacc.account_info.customer_id = self.customer_id
         self.psacc.save_config(name=config_prefix + "config.json")
         res = self.psacc.get_vehicles()
 

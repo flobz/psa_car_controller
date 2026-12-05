@@ -3,7 +3,8 @@ from datetime import datetime, timedelta
 from unittest.mock import MagicMock
 from unittest import mock
 
-from psa_car_controller.psa.RemoteClient import KEEPALIVE_PERIOD, MAX_REFRESH_DELAY, RemoteClient
+from psa_car_controller.psa.RemoteClient import KEEPALIVE_PERIOD, MAX_REFRESH_DELAY, MAX_REFUSED_CONNECTS, \
+    RemoteClient
 from psa_car_controller.psa.RemoteCredentials import RemoteCredentials
 from psa_car_controller.psa.otp.otp import ConfigException
 
@@ -75,6 +76,38 @@ class TestRefreshRemoteToken(unittest.TestCase):
         # THEN a new token is fetched, otherwise paho retries forever with the stale one
         remote_client.manager.refresh_token_now.assert_called_once()
         remote_client.mqtt_client.username_pw_set.assert_called_once_with("IMA_OAUTH_ACCESS_TOKEN", "access_token")
+
+    @mock.patch('psa_car_controller.psa.RemoteClient.threading.Thread')
+    def test_repeatedly_refused_connection_recreates_the_client(self, thread):
+        remote_client = get_remote_client()
+        for _ in range(MAX_REFUSED_CONNECTS - 1):
+            remote_client._on_mqtt_disconnect(None, None, 5)
+        thread.assert_not_called()
+
+        remote_client._on_mqtt_disconnect(None, None, 5)
+
+        self.assertEqual(remote_client._recreate_mqtt_client, thread.call_args.kwargs["target"])
+        self.assertEqual(0, remote_client.refused_connects)
+
+    def test_accepted_connection_resets_the_refusal_count(self):
+        remote_client = get_remote_client()
+        remote_client.refused_connects = MAX_REFUSED_CONNECTS - 1
+        remote_client.vehicles_list = []
+        remote_client._RemoteClient__on_mqtt_connect(MagicMock(), None, {}, 0)
+        self.assertEqual(0, remote_client.refused_connects)
+
+    @mock.patch('psa_car_controller.psa.RemoteClient.mqtt.Client')
+    def test_recreate_replaces_the_client(self, client_class):
+        remote_client = get_remote_client()
+        old_client = remote_client.mqtt_client
+
+        remote_client._recreate_mqtt_client()
+
+        old_client.disconnect.assert_called_once()
+        old_client.loop_stop.assert_called_once()
+        self.assertIs(client_class.return_value, remote_client.mqtt_client)
+        remote_client.mqtt_client.connect.assert_called_once()
+        remote_client.mqtt_client.loop_start.assert_called_once()
 
     def test_unforced_refresh_respects_ttl(self):
         # GIVEN a remote client whose remote credentials were updated less than MQTT_TOKEN_TTL ago

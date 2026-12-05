@@ -4,7 +4,6 @@ import threading
 from datetime import datetime
 from os import environ
 from typing import Optional
-import time
 
 import paho.mqtt.client as mqtt
 from requests import RequestException
@@ -41,6 +40,8 @@ MAX_REFRESH_DELAY = 120
 # so it must run well within that lifetime: 8h keeps the chain rotating forever and
 # survives one missed cycle.
 KEEPALIVE_PERIOD = 3600 * 8
+# grace period for the status API to catch up with a charge start before the car is woken up
+CHARGE_START_WAKEUP_DELAY = 60
 
 
 class RemoteException(Exception):
@@ -68,6 +69,7 @@ class RemoteClient:
         self._lock = threading.Lock()
         self.update_thread: threading.Timer = None
         self.remote_token_last_update: Optional[datetime] = None
+        self.pending_charge_wakeups = set()
 
     def __on_mqtt_connect(self, client, userdata, result_code, _):  # pylint: disable=unused-argument
         logger.info("Connected with result code %s", result_code)
@@ -82,10 +84,11 @@ class RemoteClient:
         logger.warning("Disconnected with result code %d", result_code)
         if result_code == 1:
             self._refresh_remote_token(force=True)
-        elif result_code == 7:
-            # the broker closes the socket without CONNACK when the access token is expired:
-            # paho then retries forever with the same stale token unless it is refreshed here.
-            # Throttling is handled inside _refresh_remote_token.
+        elif result_code in (mqtt.MQTT_ERR_CONN_REFUSED, mqtt.MQTT_ERR_CONN_LOST):
+            # the broker refuses (rc 5) or drops the socket without CONNACK (rc 7) when the access
+            # token is expired: paho then retries forever with the same stale token unless it is
+            # refreshed here. Throttling is handled inside _refresh_remote_token.
+            logger.warning(mqtt.error_string(result_code))
             self._refresh_remote_token(force=True)
         else:
             logger.warning(mqtt.error_string(result_code))
@@ -155,16 +158,35 @@ class RemoteClient:
         logger.debug("lock state of %s set from mqtt: %s", car.vin, lock_state)
 
     def _fix_not_updated_api(self, charge_info, vin):
-        if charge_info is not None and (charge_info.get('remaining_time', 0) != 0 or charge_info.get('rate', 0) != 0):
-            try:
-                car = self.vehicles_list.get_car_by_vin(vin=vin)
-                if car and car.status.get_energy('Electric').charging.status != INPROGRESS:
-                    # fix a psa server bug where charge beginning without status api being properly updated
-                    logger.warning("charge begin but API isn't updated")
-                    time.sleep(60)
-                    self.wakeup(vin)
-            except (IndexError, AttributeError, RateLimitException):
-                logger.exception("on_mqtt_message:")
+        # only the rate tells a running charge: some cars keep reporting a stale remaining_time
+        if charge_info is None or charge_info.get('rate', 0) == 0 or not self._status_misses_charge(vin):
+            return
+        if vin in self.pending_charge_wakeups:
+            return
+        # fix a psa server bug where charge beginning without status api being properly updated
+        logger.warning("charge begin but API isn't updated")
+        self.pending_charge_wakeups.add(vin)
+        # waiting in this paho callback would block the network loop and make the broker drop us
+        timer = threading.Timer(CHARGE_START_WAKEUP_DELAY, self._wakeup_if_status_misses_charge, [vin])
+        timer.daemon = True
+        timer.start()
+
+    def _status_misses_charge(self, vin) -> bool:
+        try:
+            car = self.vehicles_list.get_car_by_vin(vin=vin)
+            return bool(car) and car.status.get_energy('Electric').charging.status != INPROGRESS
+        except (IndexError, AttributeError):
+            logger.exception("_status_misses_charge:")
+            return False
+
+    def _wakeup_if_status_misses_charge(self, vin):
+        self.pending_charge_wakeups.discard(vin)
+        if not self._status_misses_charge(vin):
+            return
+        try:
+            self.wakeup(vin)
+        except RateLimitException:
+            logger.exception("_wakeup_if_status_misses_charge:")
 
     def start(self):
         if self.load_otp():

@@ -64,6 +64,18 @@ class TestRefreshRemoteToken(unittest.TestCase):
         self.assertTrue(refreshed)
         remote_client.manager.refresh_token_now.assert_called_once()
 
+    def test_refused_connection_refreshes_the_token(self):
+        # GIVEN a remote token older than the throttle delay
+        remote_client = get_remote_client()
+        remote_client.remote_token_last_update = datetime.now() - timedelta(seconds=MAX_REFRESH_DELAY + 1)
+
+        # WHEN the broker refuses the reconnect (rc 5, not authorized)
+        remote_client._on_mqtt_disconnect(None, None, 5)
+
+        # THEN a new token is fetched, otherwise paho retries forever with the stale one
+        remote_client.manager.refresh_token_now.assert_called_once()
+        remote_client.mqtt_client.username_pw_set.assert_called_once_with("IMA_OAUTH_ACCESS_TOKEN", "access_token")
+
     def test_unforced_refresh_respects_ttl(self):
         # GIVEN a remote client whose remote credentials were updated less than MQTT_TOKEN_TTL ago
         remote_client = get_remote_client()

@@ -214,7 +214,10 @@ class RemoteClient:
             return False
         message = mqtt_request.get_message_to_json(self.remoteCredentials.access_token)
         logger.debug("mqtt publish: %s %s", mqtt_request.topic, message)
-        self.mqtt_client.publish(mqtt_request.topic, message)
+        result = self.mqtt_client.publish(mqtt_request.topic, message)
+        if result.rc != mqtt.MQTT_ERR_SUCCESS:
+            logger.error("MQTT publish failed: %s", mqtt.error_string(result.rc))
+            return False
         if store:
             self.last_request = mqtt_request
         return True
@@ -353,8 +356,7 @@ class RemoteClient:
             programs = DEFAULT_PRECONDITIONING_PROGRAM
         msg = self.mqtt_request(vin, {"asap": value, "programs": programs}, "/ThermalPrecond")
         logger.info("Preconditioning: %s", msg)
-        self.publish(msg)
-        return True
+        return self.publish(msg)
 
     def load_otp(self, force_new=False):
         otp_session = load_otp()

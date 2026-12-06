@@ -233,7 +233,15 @@ def finishOtp(n_clicks, code_pin, sms_code):  # pylint: disable=unused-argument
             otp_session = new_otp_session(sms_code, code_pin, app.myp.remote_client.otp)
             app.myp.remote_client.otp = otp_session
             app.myp.save_config()
+            remote = app.myp.remote_client
+            previous_exchange = remote.remote_token_last_update
             app.start_remote_control()
+            if not remote.remoteCredentials.access_token or remote.remote_token_last_update == previous_exchange:
+                return dbc.Alert(
+                    "OTP enrollment was saved, but the controller could not confirm a new remote-command token. "
+                    "Check the controller log before requesting another SMS.",
+                    color="warning",
+                ), True
             home = dash_app.get_relative_path("/")
             alert = dbc.Alert(
                 ["OTP config finished! Redirecting to home in 5 seconds… ",

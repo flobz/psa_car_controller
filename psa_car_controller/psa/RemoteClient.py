@@ -4,7 +4,6 @@ import threading
 from datetime import datetime
 from os import environ
 from typing import Optional
-import time
 
 import paho.mqtt.client as mqtt
 from requests import RequestException
@@ -41,6 +40,11 @@ MAX_REFRESH_DELAY = 120
 # so it must run well within that lifetime: 8h keeps the chain rotating forever and
 # survives one missed cycle.
 KEEPALIVE_PERIOD = 3600 * 8
+# grace period for the status API to catch up with a charge start before the car is woken up
+CHARGE_START_WAKEUP_DELAY = 60
+# the broker kept refusing a client for 30h although its token was refreshed several times,
+# while a new client connected at once: after this many refusals in a row the client is rebuilt
+MAX_REFUSED_CONNECTS = 3
 
 
 class RemoteException(Exception):
@@ -68,9 +72,20 @@ class RemoteClient:
         self._lock = threading.Lock()
         self.update_thread: threading.Timer = None
         self.remote_token_last_update: Optional[datetime] = None
+        self.pending_charge_wakeups = set()
+        self.refused_connects = 0
+        self.last_recreate: Optional[datetime] = None
 
-    def __on_mqtt_connect(self, client, userdata, result_code, _):  # pylint: disable=unused-argument
+    def __on_mqtt_connect(self, client, userdata, flags, result_code):  # pylint: disable=unused-argument
         logger.info("Connected with result code %s", result_code)
+        if result_code == mqtt.CONNACK_REFUSED_IDENTIFIER_REJECTED:
+            # the broker rejects remote tokens of an otp device that was replaced by a new otp
+            # config; refreshing them keeps them bound to the old device, only a new otp code helps
+            logger.warning("mqtt identity rejected, the next token refresh asks for a new otp code")
+            self.remoteCredentials.refresh_token = None
+        if result_code != mqtt.CONNACK_ACCEPTED:
+            return
+        self.refused_connects = 0
         topics = [MQTT_RESP_TOPIC + self.account_info.get_mqtt_customer_id() + "/#"]
         for car in self.vehicles_list:
             topics.append(MQTT_EVENT_TOPIC + car.vin)
@@ -82,10 +97,19 @@ class RemoteClient:
         logger.warning("Disconnected with result code %d", result_code)
         if result_code == 1:
             self._refresh_remote_token(force=True)
-        elif result_code == 7:
-            # the broker closes the socket without CONNACK when the access token is expired:
-            # paho then retries forever with the same stale token unless it is refreshed here.
-            # Throttling is handled inside _refresh_remote_token.
+        elif result_code == mqtt.MQTT_ERR_CONN_REFUSED and self.refused_connects + 1 >= MAX_REFUSED_CONNECTS \
+                and self._may_recreate_mqtt_client():
+            self.refused_connects = 0
+            self.last_recreate = datetime.now()
+            # rebuilding from inside a paho callback would deadlock on the network loop
+            threading.Thread(target=self._recreate_mqtt_client, daemon=True).start()
+        elif result_code in (mqtt.MQTT_ERR_CONN_REFUSED, mqtt.MQTT_ERR_CONN_LOST):
+            # the broker refuses (rc 5) or drops the socket without CONNACK (rc 7) when the access
+            # token is expired: paho then retries forever with the same stale token unless it is
+            # refreshed here. Throttling is handled inside _refresh_remote_token.
+            logger.warning(mqtt.error_string(result_code))
+            if result_code == mqtt.MQTT_ERR_CONN_REFUSED:
+                self.refused_connects += 1
             self._refresh_remote_token(force=True)
         else:
             logger.warning(mqtt.error_string(result_code))
@@ -155,33 +179,80 @@ class RemoteClient:
         logger.debug("lock state of %s set from mqtt: %s", car.vin, lock_state)
 
     def _fix_not_updated_api(self, charge_info, vin):
-        if charge_info is not None and (charge_info.get('remaining_time', 0) != 0 or charge_info.get('rate', 0) != 0):
-            try:
-                car = self.vehicles_list.get_car_by_vin(vin=vin)
-                if car and car.status.get_energy('Electric').charging.status != INPROGRESS:
-                    # fix a psa server bug where charge beginning without status api being properly updated
-                    logger.warning("charge begin but API isn't updated")
-                    time.sleep(60)
-                    self.wakeup(vin)
-            except (IndexError, AttributeError, RateLimitException):
-                logger.exception("on_mqtt_message:")
+        # only the rate tells a running charge: some cars keep reporting a stale remaining_time
+        if charge_info is None or charge_info.get('rate', 0) == 0 or not self._status_misses_charge(vin):
+            return
+        if vin in self.pending_charge_wakeups:
+            return
+        # fix a psa server bug where charge beginning without status api being properly updated
+        logger.warning("charge begin but API isn't updated")
+        self.pending_charge_wakeups.add(vin)
+        # waiting in this paho callback would block the network loop and make the broker drop us
+        timer = threading.Timer(CHARGE_START_WAKEUP_DELAY, self._wakeup_if_status_misses_charge, [vin])
+        timer.daemon = True
+        timer.start()
+
+    def _status_misses_charge(self, vin) -> bool:
+        try:
+            car = self.vehicles_list.get_car_by_vin(vin=vin)
+            return bool(car) and car.status.get_energy('Electric').charging.status != INPROGRESS
+        except (IndexError, AttributeError):
+            logger.exception("_status_misses_charge:")
+            return False
+
+    def _wakeup_if_status_misses_charge(self, vin):
+        self.pending_charge_wakeups.discard(vin)
+        if not self._status_misses_charge(vin):
+            return
+        try:
+            self.wakeup(vin)
+        except RateLimitException:
+            logger.exception("_wakeup_if_status_misses_charge:")
 
     def start(self):
-        if self.load_otp():
-            self.mqtt_client = mqtt.Client(clean_session=True, protocol=mqtt.MQTTv311)
-            if environ.get("MQTT_LOG", "0") == "1":
-                self.mqtt_client.enable_logger(logger=logger)
-            if self._refresh_remote_token():
-                self.mqtt_client.tls_set_context()
-                self.mqtt_client.on_connect = self.__on_mqtt_connect
-                self.mqtt_client.on_message = self._on_mqtt_message
-                self.mqtt_client.on_disconnect = self._on_mqtt_disconnect
-                self.mqtt_client.connect(MQTT_SERVER, 8885, 60)
-                self.mqtt_client.loop_start()
-                self.__keep_mqtt()
-                return self.mqtt_client.is_connected()
+        if self.load_otp() and self._connect_mqtt():
+            self.__keep_mqtt()
+            return self.mqtt_client.is_connected()
         logger.error("Can't configure MQTT Client")
         return False
+
+    def _connect_mqtt(self) -> bool:
+        self.mqtt_client = mqtt.Client(clean_session=True, protocol=mqtt.MQTTv311)
+        if environ.get("MQTT_LOG", "0") == "1":
+            self.mqtt_client.enable_logger(logger=logger)
+        if not self._refresh_remote_token():
+            return False
+        self.mqtt_client.tls_set_context()
+        self.mqtt_client.on_connect = self.__on_mqtt_connect
+        self.mqtt_client.on_message = self._on_mqtt_message
+        self.mqtt_client.on_disconnect = self._on_mqtt_disconnect
+        self.mqtt_client.connect(MQTT_SERVER, 8885, 60)
+        self.mqtt_client.loop_start()
+        return True
+
+    def _may_recreate_mqtt_client(self) -> bool:
+        # a fresh client starts paho's reconnect backoff from zero again, so recreating on every
+        # third refusal turned a refusing broker into a connect attempt every second
+        return self.last_recreate is None or \
+            (datetime.now() - self.last_recreate).total_seconds() >= MAX_REFRESH_DELAY
+
+    def _recreate_mqtt_client(self):
+        logger.warning("mqtt connection refused %d times in a row, recreating the mqtt client",
+                       MAX_REFUSED_CONNECTS)
+        old_client = self.mqtt_client
+        old_client.on_disconnect = None
+        old_client.disconnect()
+        old_client.loop_stop()
+        try:
+            if self._connect_mqtt():
+                return
+            logger.error("_recreate_mqtt_client: remote token refresh failed")
+        except (OSError, ValueError):
+            logger.exception("_recreate_mqtt_client")
+        # unlike paho's own reconnect loop, nothing else retries a client that never connected
+        retry = threading.Timer(MAX_REFRESH_DELAY, self._recreate_mqtt_client)
+        retry.daemon = True
+        retry.start()
 
     def stop(self):
         if self.mqtt_client:
@@ -193,11 +264,13 @@ class RemoteClient:
             self.update_thread.join(timeout=TIMEOUT_IN_S)
 
     def __keep_mqtt(self):  # avoid token expiration
-        if len(self.vehicles_list) > 0:
-            try:
-                self.wakeup(self.vehicles_list[0].vin)
-            except Exception:
-                logger.exception("__keep_mqtt")
+        # the refresh only talks to the auth server; going through wakeup() also woke the car
+        # and triggered follow-up wakeups, just to get this refresh as a side effect
+        try:
+            if not self._refresh_remote_token():
+                logger.error("__keep_mqtt: remote token refresh failed")
+        except Exception:
+            logger.exception("__keep_mqtt")
         self.update_thread = threading.Timer(KEEPALIVE_PERIOD, self.__keep_mqtt)
         self.update_thread.daemon = True
         self.update_thread.start()

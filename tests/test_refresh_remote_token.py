@@ -89,6 +89,40 @@ class TestRefreshRemoteToken(unittest.TestCase):
         self.assertEqual(remote_client._recreate_mqtt_client, thread.call_args.kwargs["target"])
         self.assertEqual(0, remote_client.refused_connects)
 
+    @mock.patch('psa_car_controller.psa.RemoteClient.threading.Thread')
+    def test_recreating_is_throttled(self, thread):
+        # GIVEN a client that was just recreated
+        remote_client = get_remote_client()
+        remote_client.last_recreate = datetime.now()
+
+        # WHEN the broker keeps refusing
+        for _ in range(MAX_REFUSED_CONNECTS * 3):
+            remote_client._on_mqtt_disconnect(None, None, 5)
+
+        # THEN paho's own backoff handles the retries instead of a new client every few seconds
+        thread.assert_not_called()
+
+    @mock.patch('psa_car_controller.psa.RemoteClient.threading.Thread')
+    def test_recreating_again_after_max_delay(self, thread):
+        remote_client = get_remote_client()
+        remote_client.last_recreate = datetime.now() - timedelta(seconds=MAX_REFRESH_DELAY + 1)
+
+        for _ in range(MAX_REFUSED_CONNECTS):
+            remote_client._on_mqtt_disconnect(None, None, 5)
+
+        thread.assert_called_once()
+
+    def test_rejected_identity_asks_for_a_new_otp_code(self):
+        # GIVEN remote tokens of an otp device that was replaced by a new otp config
+        remote_client = get_remote_client()
+        remote_client.vehicles_list = []
+
+        # WHEN the broker rejects the identity (CONNACK rc 2)
+        remote_client._RemoteClient__on_mqtt_connect(MagicMock(), None, {}, 2)
+
+        # THEN the next refresh takes the otp path instead of refreshing the dead token
+        self.assertIsNone(remote_client.remoteCredentials.refresh_token)
+
     def test_accepted_connection_resets_the_refusal_count(self):
         remote_client = get_remote_client()
         remote_client.refused_connects = MAX_REFUSED_CONNECTS - 1

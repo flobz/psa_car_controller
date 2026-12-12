@@ -74,9 +74,15 @@ class RemoteClient:
         self.remote_token_last_update: Optional[datetime] = None
         self.pending_charge_wakeups = set()
         self.refused_connects = 0
+        self.last_recreate: Optional[datetime] = None
 
     def __on_mqtt_connect(self, client, userdata, flags, result_code):  # pylint: disable=unused-argument
         logger.info("Connected with result code %s", result_code)
+        if result_code == mqtt.CONNACK_REFUSED_IDENTIFIER_REJECTED:
+            # the broker rejects remote tokens of an otp device that was replaced by a new otp
+            # config; refreshing them keeps them bound to the old device, only a new otp code helps
+            logger.warning("mqtt identity rejected, the next token refresh asks for a new otp code")
+            self.remoteCredentials.refresh_token = None
         if result_code != mqtt.CONNACK_ACCEPTED:
             return
         self.refused_connects = 0
@@ -91,8 +97,10 @@ class RemoteClient:
         logger.warning("Disconnected with result code %d", result_code)
         if result_code == 1:
             self._refresh_remote_token(force=True)
-        elif result_code == mqtt.MQTT_ERR_CONN_REFUSED and self.refused_connects + 1 >= MAX_REFUSED_CONNECTS:
+        elif result_code == mqtt.MQTT_ERR_CONN_REFUSED and self.refused_connects + 1 >= MAX_REFUSED_CONNECTS \
+                and self._may_recreate_mqtt_client():
             self.refused_connects = 0
+            self.last_recreate = datetime.now()
             # rebuilding from inside a paho callback would deadlock on the network loop
             threading.Thread(target=self._recreate_mqtt_client, daemon=True).start()
         elif result_code in (mqtt.MQTT_ERR_CONN_REFUSED, mqtt.MQTT_ERR_CONN_LOST):
@@ -221,6 +229,12 @@ class RemoteClient:
         self.mqtt_client.connect(MQTT_SERVER, 8885, 60)
         self.mqtt_client.loop_start()
         return True
+
+    def _may_recreate_mqtt_client(self) -> bool:
+        # a fresh client starts paho's reconnect backoff from zero again, so recreating on every
+        # third refusal turned a refusing broker into a connect attempt every second
+        return self.last_recreate is None or \
+            (datetime.now() - self.last_recreate).total_seconds() >= MAX_REFRESH_DELAY
 
     def _recreate_mqtt_client(self):
         logger.warning("mqtt connection refused %d times in a row, recreating the mqtt client",

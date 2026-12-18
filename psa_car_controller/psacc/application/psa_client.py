@@ -72,6 +72,7 @@ class PSAClient:
         self.config_file = DEFAULT_CONFIG_FILENAME
         Ecomix.co2_signal_key = co2_signal_api
         self.refresh_thread: threading.Timer = None
+        self.stopped = False
         remote_credentials = RemoteCredentials(remote_refresh_token)
         remote_credentials.update_callbacks.append(self.save_config)
         self.remote_client = RemoteClient(self.account_info,
@@ -117,8 +118,16 @@ class PSAClient:
             car.status = res
         return res
 
+    def stop(self):
+        """Stop the status refresh and MQTT, for a client being replaced (a new sign-in). Left running, they keep
+        using this client's spent tokens and fill the log with refresh errors."""
+        self.stopped = True
+        if self.refresh_thread:
+            self.refresh_thread.cancel()
+        self.remote_client.stop()
+
     def __refresh_vehicle_info(self):
-        if self.info_refresh_rate is not None:
+        if self.info_refresh_rate is not None and not self.stopped:
             if self.refresh_thread and self.refresh_thread.is_alive():
                 logger.debug("refresh_vehicle_info: precedent task still alive")
                 self.refresh_thread.cancel()

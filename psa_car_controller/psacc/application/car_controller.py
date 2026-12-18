@@ -4,7 +4,9 @@ import logging
 import socket
 import sys
 import threading
+from datetime import datetime, timezone
 from os import path
+from typing import Optional
 
 import psa_car_controller
 
@@ -80,6 +82,10 @@ class PSACarController(metaclass=Singleton):
         if self.args.config:
             self.config_name = self.args.config
         if path.isfile(self.config_name):
+            previous = getattr(self, "myp", None)
+            if previous is not None:
+                # A new sign-in reloads the app: stop the old client, or it keeps refreshing with its dead token.
+                previous.stop()
             self.myp = PSAClient.load_config(name=self.config_name)
         elif self.args.web_conf:
             logger.error("No config file")
@@ -115,6 +121,23 @@ class PSACarController(metaclass=Singleton):
                 raise ConnectionError
         self.save_config()
         return True
+
+    def signed_out_since(self) -> Optional[float]:
+        """When the car account refused psacc's refresh token (a time.time() value), or None while signed in."""
+        manager = getattr(getattr(self, "myp", None), "manager", None)
+        return getattr(manager, "signed_out_since", None)
+
+    def status(self) -> dict:
+        """Whether psacc is signed in to the car account and connected for remote control, for monitoring."""
+        myp = getattr(self, "myp", None)
+        since = self.signed_out_since()
+        mqtt_client = getattr(getattr(myp, "remote_client", None), "mqtt_client", None)
+        return {
+            "configured": myp is not None,
+            "signed_in": bool(self.is_good and myp is not None and since is None),
+            "signed_out_since": datetime.fromtimestamp(since, timezone.utc).isoformat() if since else None,
+            "mqtt_connected": bool(mqtt_client is not None and mqtt_client.is_connected()),
+        }
 
     def save_config(self):
         threading.Timer(30, self.save_config).start()

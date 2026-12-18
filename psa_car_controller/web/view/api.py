@@ -31,6 +31,13 @@ def json_response(json: str, status=200):
     )
 
 
+@app.route('/status')
+def status():
+    """For monitoring (e.g. a Home Assistant alert): signed_in turns false when the car account has signed psacc
+    out, which otherwise shows only in the log while the last known data keeps being served."""
+    return jsonify(APP.status())
+
+
 @app.route('/get_vehicles')
 def get_vehicules():
     response = app.response_class(

@@ -76,8 +76,15 @@ def display_page(pathname, search):
     pathname = pathname[len(prefix) - 1:]
     query_params = parse_qs(urlparse(search).query)
     no_header = query_params.get("header", None) == ["false"]
+    signed_out_since = APP.signed_out_since()
     if pathname == "/config_connect":
         page = get_oauth_config_layout(query_params["url"][0])
+    elif signed_out_since and pathname != "/log":
+        # The car account refused the refresh token: nothing works until a new sign-in, so every page opens there.
+        when = datetime.fromtimestamp(signed_out_since).strftime("%d %b %H:%M")
+        page = html.Div([dbc.Alert(f"Your car account signed psacc out ({when}). Sign in again below.",
+                                   color="warning", className="mt-2"),
+                         config_layout("login")])
     elif not APP.is_good or pathname == "/config_login":
         page = config_layout("login")
     elif pathname == "/config":

@@ -61,3 +61,37 @@ class TestAssociationSetup(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     setup.connect("code")
                 setup.psacc.save_config.assert_not_called()
+
+    def test_non_default_config_prefix_is_bound_before_discovery(self):
+        setup = self.make_setup({"id": "ACNT123"})
+        setup.psacc.get_vehicles.return_value = []
+
+        with self.assertRaisesRegex(ValueError, "No vehicle"):
+            setup.connect("code", config_prefix="install/")
+
+        self.assertEqual("install/config.json", setup.psacc.config_file)
+        setup.psacc.save_config.assert_called_once_with(name="install/config.json")
+
+    def test_failed_discovery_does_not_continue_setup(self):
+        setup = self.make_setup({"id": "ACNT123"})
+        setup.psacc.get_vehicles.return_value = None
+
+        with self.assertRaisesRegex(ConnectionError, "discover"):
+            setup.connect("code")
+
+    def test_setup_starts_remote_control_only_after_successful_startup(self):
+        for is_good, expected_calls in ((False, 0), (True, 1)):
+            with self.subTest(is_good=is_good):
+                setup = self.make_setup({"id": "ACNT123", "vehicles": []})
+                vehicle = Mock(vin="VIN")
+                setup.psacc.get_vehicles.return_value = [vehicle]
+                with patch.object(app_decoder, "ChargeControls"), \
+                        patch.object(app_decoder, "ChargeControl"), \
+                        patch.object(app_decoder, "PSACarController") as controller:
+                    controller.return_value.load_app.return_value = True
+                    controller.return_value.is_good = is_good
+
+                    setup.connect("code")
+
+                    self.assertEqual(expected_calls,
+                                     controller.return_value.start_remote_control.call_count)

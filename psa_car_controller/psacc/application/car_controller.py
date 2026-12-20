@@ -98,8 +98,10 @@ class PSACarController(metaclass=Singleton):
         else:
             self.is_good = False
             self.is_good = self.myp.manager.refresh_token_now()
+            vehicles = self.myp.get_vehicles() if self.is_good else None
+            self.is_good = vehicles is not None
             if self.is_good:
-                logger.info(str(self.myp.get_vehicles()))
+                logger.info(str(vehicles))
             else:
                 if self.args.web_conf:
                     logger.error("Please reconnect by going to config web page")

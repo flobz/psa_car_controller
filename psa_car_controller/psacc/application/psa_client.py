@@ -56,6 +56,7 @@ class PSAClient:
         self.vehicles_list = Cars.load_cars(CARS_FILE)
         self.customer_id = customer_id
         self._config_hash = None
+        self._config_lock = threading.Lock()
         self.api_config.verify_ssl = True
         self.api_config.api_key['client_id'] = self.client_id
         self.api_config.api_key['x-introspect-realm'] = self.realm
@@ -118,7 +119,6 @@ class PSAClient:
                         return res
                 except (ApiException, HTTPError) as ex:
                     logger.error("get_vehicle_info: ApiException: %s", ex, exc_info_debug=True)
-            car.status = res
         return res
 
     def __refresh_vehicle_info(self):
@@ -145,12 +145,16 @@ class PSAClient:
     def get_vehicles(self):
         try:
             res = self.api().get_vehicles_by_device()
+            discovered_vins = set()
             for vehicle in res.embedded.vehicles:
+                discovered_vins.add(vehicle.vin)
                 self.vehicles_list.add(Car(vehicle.vin, vehicle.id, vehicle.brand, vehicle.label))
+            self.vehicles_list[:] = [car for car in self.vehicles_list if car.vin in discovered_vins]
             self.vehicles_list.save_cars()
+            return self.vehicles_list
         except (ApiException, HTTPError):
             logger.exception("get_vehicles:")
-        return self.vehicles_list
+            return None
 
     def get_charge_status(self, vin):
         data = self.get_vehicle_info(vin)
@@ -158,15 +162,16 @@ class PSAClient:
         return status
 
     def save_config(self, name=None, force=False):
-        if name is None:
-            name = self.config_file
-        config_str = json.dumps(self, cls=PSAClientEncoder, sort_keys=True, indent=4).encode("utf8")
-        new_hash = md5(config_str).hexdigest()
-        if force or self._config_hash != new_hash:
-            with open(name, "wb") as f:
-                f.write(config_str)
-            self._config_hash = new_hash
-            logger.info("save config change")
+        with self._config_lock:
+            if name is None:
+                name = self.config_file
+            config_str = json.dumps(self, cls=PSAClientEncoder, sort_keys=True, indent=4).encode("utf8")
+            new_hash = md5(config_str).hexdigest()
+            if force or self._config_hash != new_hash:
+                with open(name, "wb") as f:
+                    f.write(config_str)
+                self._config_hash = new_hash
+                logger.info("save config change")
 
     @staticmethod
     def load_config(name="config.json"):

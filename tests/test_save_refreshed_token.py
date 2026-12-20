@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+import threading
 import unittest
 from http import HTTPStatus
 from unittest import mock
@@ -56,3 +57,54 @@ class TestSaveRefreshedToken(unittest.TestCase):
             client.manager.refresh_callbacks = [save_config]
             self.assertFalse(client.manager.refresh_token_now())
         save_config.assert_not_called()
+
+    def test_periodic_save_cannot_overwrite_newer_refresh(self):
+        client = get_psa_client(self.config_file)
+        client.save_config()
+        original_dumps = json.dumps
+        old_serialized = threading.Event()
+        release_old = threading.Event()
+        refresh_done = threading.Event()
+        errors = []
+
+        def controlled_dumps(obj, **kwargs):
+            serialized = original_dumps(obj, **kwargs)
+            if json.loads(serialized)["refresh_token"] == "old_refresh_token":
+                old_serialized.set()
+                if not release_old.wait(2):
+                    raise TimeoutError("timed out waiting to release the old snapshot")
+            return serialized
+
+        def periodic_save():
+            try:
+                client.save_config(force=True)
+            except BaseException as ex:  # propagate thread failures to the test
+                errors.append(ex)
+
+        def refreshed_save():
+            try:
+                client.manager.refresh_token = "new_refresh_token"
+                client.save_config()
+            except BaseException as ex:  # propagate thread failures to the test
+                errors.append(ex)
+            finally:
+                refresh_done.set()
+
+        with mock.patch("psa_car_controller.psacc.application.psa_client.json.dumps",
+                        side_effect=controlled_dumps):
+            periodic = threading.Thread(target=periodic_save, daemon=True)
+            periodic.start()
+            self.assertTrue(old_serialized.wait(1))
+            refreshed = threading.Thread(target=refreshed_save, daemon=True)
+            refreshed.start()
+            # Without a lock the new save finishes first and the old save then overwrites it.
+            # With a lock the new save waits until the old snapshot has been committed.
+            refresh_done.wait(1)
+            release_old.set()
+            periodic.join(2)
+            refreshed.join(2)
+
+        self.assertFalse(periodic.is_alive())
+        self.assertFalse(refreshed.is_alive())
+        self.assertEqual([], errors)
+        self.assertEqual("new_refresh_token", saved_refresh_token(self.config_file))

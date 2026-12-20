@@ -3,6 +3,7 @@ import hashlib
 import secrets
 import base64
 import time
+from copy import copy
 from typing import Tuple
 
 from http import HTTPStatus
@@ -11,7 +12,7 @@ from typing import Optional
 from oauth2_client.credentials_manager import CredentialManager, OAuthError, ServiceInformation
 from requests import Response, RequestException
 
-from psa_car_controller.common.utils import rate_limit, TIMEOUT_IN_S
+from psa_car_controller.common.utils import rate_limit, RateLimitException, TIMEOUT_IN_S
 from psa_car_controller.psa import connected_car_api
 from psa_car_controller.psa.connected_car_api import ApiClient
 from psa_car_controller.psa.connected_car_api.rest import ApiException
@@ -78,6 +79,12 @@ class OpenIdCredentialManager(CredentialManager):
     def access_token(self):
         return self._access_token
 
+    def _refresh_token(self):
+        """Notify persistence callbacks after explicit and automatic token refreshes."""
+        super()._refresh_token()
+        for refresh_callback in self.refresh_callbacks:
+            refresh_callback()
+
     @rate_limit(6, 1800)
     def refresh_token_now(self):
         # The PSA token endpoint sometimes drops the connection without a
@@ -89,8 +96,6 @@ class OpenIdCredentialManager(CredentialManager):
             try:
                 self._refresh_token()
                 logger.info("access token refreshed")
-                for refresh_callback in self.refresh_callbacks:
-                    refresh_callback()
                 return True
             except OAuthError as e:
                 logger.error("Can't refresh token: %s", e)
@@ -138,27 +143,37 @@ class OauthAPIClient(ApiClient):
                  _return_http_data_only=None, collection_formats=None,
                  _preload_content=True, _request_timeout=None):
         _request_timeout = _request_timeout or TIMEOUT_IN_S
+        # Generated auth handling mutates query/header collections in place; copy them for every attempt.
         for attempt in range(0, 2):
             try:
                 if not async_req:
                     return self._ApiClient__call_api(resource_path, method,
-                                                     path_params, query_params, header_params,
+                                                     path_params,
+                                                     copy(query_params),
+                                                     copy(header_params),
                                                      body, post_params, files,
                                                      response_type, auth_settings,
                                                      _return_http_data_only, collection_formats,
                                                      _preload_content, _request_timeout)
                 return self.pool.apply_async(self.__call_api, (resource_path,
-                                                               method, path_params, query_params,
-                                                               header_params, body,
+                                                               method, path_params,
+                                                               copy(query_params),
+                                                               copy(header_params),
+                                                               body,
                                                                post_params, files,
                                                                response_type, auth_settings,
                                                                _return_http_data_only,
                                                                collection_formats,
                                                                _preload_content, _request_timeout))
             except ApiException as e:
-                if (attempt == 1 or e.status != HTTPStatus.UNAUTHORIZED.value
-                        or not self.configuration.refresh_callback()):
+                if attempt == 1 or e.status != HTTPStatus.UNAUTHORIZED.value:
                     raise e
+                try:
+                    if not self.configuration.refresh_callback():
+                        raise e
+                except RateLimitException:
+                    logger.warning("OAuth token refresh rate limit exceeded")
+                    raise e from None
                 # refresh_callback() renewed the manager's session token, but the retry re-reads
                 # configuration.access_token: without re-syncing it here the retry re-sends the
                 # same stale token and 401s identically.

@@ -6,7 +6,7 @@ from http import HTTPStatus
 from unittest import mock
 from unittest.mock import MagicMock
 
-from oauth2_client.credentials_manager import OAuthError
+from oauth2_client.credentials_manager import CredentialManager, OAuthError
 
 from psa_car_controller.psacc.application.psa_client import PSAClient
 from psa_car_controller.psacc.model.car import Cars
@@ -38,10 +38,11 @@ class TestSaveRefreshedToken(unittest.TestCase):
         self.assertEqual("old_refresh_token", saved_refresh_token(self.config_file))
 
         # WHEN a refresh returns a new refresh token
-        def refresh():
-            client.manager.refresh_token = "new_refresh_token"
-        client.manager._refresh_token = MagicMock(side_effect=refresh)
-        self.assertTrue(client.manager.refresh_token_now())
+        def refresh(manager):
+            manager.refresh_token = "new_refresh_token"
+        # Patch the base method so the subclass callback wrapper remains in the call path.
+        with mock.patch.object(CredentialManager, "_refresh_token", new=refresh):
+            self.assertTrue(client.manager.refresh_token_now())
 
         # THEN config.json holds the new token straight away, not only after the periodic save
         self.assertEqual("new_refresh_token", saved_refresh_token(self.config_file))

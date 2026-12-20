@@ -18,7 +18,7 @@ jobs:
        run: |
          python -m pip install --upgrade pip
          pip install poetry
-         sudo apt-get install libblas3 liblapack3 liblapack-dev libblas-dev gfortran libatlas-base-dev
+         sudo apt-get install libblas3 liblapack3 liblapack-dev libblas-dev gfortran
      - name: Build and publish
        run: |
          export PSACC_VERSION=$(git describe --tags --abbrev=0)

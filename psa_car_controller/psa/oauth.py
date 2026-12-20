@@ -110,6 +110,11 @@ class OpenIdCredentialManager(CredentialManager):
 class Oauth2PSACCApiConfig(connected_car_api.Configuration):
     def __init__(self):
         super().__init__()
+        # The generated Configuration adds a console handler of its own to the urllib3 and connected_car_api
+        # loggers, one more per instance (each login creates one). Their messages already reach psacc's handlers
+        # through the root logger, so they were printed twice or more: keep only psacc's handlers.
+        for configured_logger in self.logger.values():
+            configured_logger.removeHandler(self.logger_stream_handler)
         self.refresh_callback = lambda: True
 
     def set_refresh_callback(self, callback):

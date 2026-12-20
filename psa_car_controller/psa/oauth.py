@@ -60,14 +60,18 @@ class OpenIdCredentialManager(CredentialManager):
 
     @staticmethod
     def _is_token_expired(response: Response) -> bool:
-        if response.status_code == HTTPStatus.UNAUTHORIZED.value:
-            logger.info("token expired, renew")
-            try:
-                json_data = response.json()
-                return json_data.get('moreInformation') == 'Token is invalid'
-            except ValueError:
-                return False
-        else:
+        if response.status_code != HTTPStatus.UNAUTHORIZED.value:
+            return False
+        # the gateway signals an expired access token via the WWW-Authenticate header; matching a
+        # single body string breaks whenever the gateway changes its error message (e.g.
+        # "Cannot pass the security checks that are required by the target API or operation")
+        www_authenticate = response.headers.get('WWW-Authenticate', "")
+        if "invalid_token" in www_authenticate:
+            return True
+        try:
+            json_data = response.json()
+            return json_data.get('moreInformation') == 'Token is invalid'
+        except ValueError:
             return False
 
     @property
@@ -111,9 +115,18 @@ class Oauth2PSACCApiConfig(connected_car_api.Configuration):
     def __init__(self):
         super().__init__()
         self.refresh_callback = lambda: True
+        self._manager = None
 
     def set_refresh_callback(self, callback):
         self.refresh_callback = callback
+
+    def set_manager(self, manager):
+        """Keep a reference to the OpenIdCredentialManager so a 401 retry can re-sync
+        configuration.access_token with the token the manager just refreshed."""
+        self._manager = manager
+
+    def get_manager_access_token(self) -> str:
+        return self._manager.access_token if self._manager is not None else self.access_token
 
 
 class OauthAPIClient(ApiClient):
@@ -145,4 +158,7 @@ class OauthAPIClient(ApiClient):
             except ApiException as e:
                 if attempt == 1 or e.reason != 'Unauthorized' or not self.configuration.refresh_callback():
                     raise e
-            return None
+                # refresh_callback() renewed the manager's session token, but the retry re-reads
+                # configuration.access_token: without re-syncing it here the retry re-sends the
+                # same stale token and 401s identically.
+                self.configuration.access_token = self.configuration.get_manager_access_token()

@@ -1,0 +1,57 @@
+import json
+import os
+import tempfile
+import unittest
+from http import HTTPStatus
+from unittest import mock
+from unittest.mock import MagicMock
+
+from oauth2_client.credentials_manager import OAuthError
+
+from psa_car_controller.psacc.application.psa_client import PSAClient
+from psa_car_controller.psacc.model.car import Cars
+
+
+def get_psa_client(config_file) -> PSAClient:
+    with mock.patch("psa_car_controller.psacc.application.psa_client.Cars.load_cars", return_value=Cars()):
+        client = PSAClient("old_refresh_token", "client_id", "client_secret", "remote_refresh_token",
+                           "customer_id", "clientsB2CPeugeot", "FR")
+    client.config_file = config_file
+    return client
+
+
+def saved_refresh_token(config_file):
+    with open(config_file, encoding="utf-8") as f:
+        return json.load(f)["refresh_token"]
+
+
+class TestSaveRefreshedToken(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        self.addCleanup(tmp.cleanup)
+        self.config_file = os.path.join(tmp.name, "config.json")
+
+    def test_refreshed_token_is_saved_immediately(self):
+        # GIVEN a client whose config on disk holds the current refresh token
+        client = get_psa_client(self.config_file)
+        client.save_config()
+        self.assertEqual("old_refresh_token", saved_refresh_token(self.config_file))
+
+        # WHEN a refresh returns a new refresh token
+        def refresh():
+            client.manager.refresh_token = "new_refresh_token"
+        client.manager._refresh_token = MagicMock(side_effect=refresh)
+        self.assertTrue(client.manager.refresh_token_now())
+
+        # THEN config.json holds the new token straight away, not only after the periodic save
+        self.assertEqual("new_refresh_token", saved_refresh_token(self.config_file))
+
+    def test_rejected_refresh_does_not_save(self):
+        # a refresh the server rejects keeps the stored token: nothing new to write
+        client = get_psa_client(self.config_file)
+        client.manager._refresh_token = MagicMock(
+            side_effect=OAuthError(HTTPStatus.BAD_REQUEST, "invalid_grant", "grant is invalid"))
+        with mock.patch.object(PSAClient, "save_config") as save_config:
+            client.manager.refresh_callbacks = [save_config]
+            self.assertFalse(client.manager.refresh_token_now())
+        save_config.assert_not_called()

@@ -179,5 +179,6 @@ class InitialSetup:
             charge_controls[vehicle.vin] = chc
         charge_controls.save_config()
         app = PSACarController()
-        app.load_app()
-        app.start_remote_control()
+        # load_app() already starts remote control once the token works, and the vehicles were just fetched above:
+        # doing either again restarted MQTT (waking the car again) and fetched the vehicle list a second time.
+        app.load_app(fetch_vehicles=False)

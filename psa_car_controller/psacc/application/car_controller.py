@@ -73,7 +73,9 @@ class PSACarController(metaclass=Singleton):
             except ConfigException as e:
                 logger.error("start_remote_control failed redo otp config: %s", e)
 
-    def load_app(self) -> bool:
+    def load_app(self, fetch_vehicles=True) -> bool:
+        """Load the config and start the services. fetch_vehicles=False skips fetching the vehicle list, for a caller
+        that has just fetched and saved it (a new login)."""
         my_logger(handler_level=int(self.args.debug))
 
         logger.info("App version %s", __version__)
@@ -99,7 +101,8 @@ class PSACarController(metaclass=Singleton):
             self.is_good = False
             self.is_good = self.myp.manager.refresh_token_now()
             if self.is_good:
-                logger.info(str(self.myp.get_vehicles()))
+                if fetch_vehicles:
+                    logger.info(str(self.myp.get_vehicles()))
             else:
                 if self.args.web_conf:
                     logger.error("Please reconnect by going to config web page")

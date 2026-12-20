@@ -77,7 +77,7 @@ class InitialSetup:
 
         # Psacc
         self.user_info = self.__fetch_user_info()
-        if self.package_name == "com.psa.mym.myopel" and not self.user_info.get("id"):
+        if not self.user_info.get("id"):
             self.customer_id = None
         else:
             self.customer_id = BRAND[self.package_name]["brand_code"] + "-" + self.user_info["id"]
@@ -119,7 +119,7 @@ class InitialSetup:
             raise ConnectionError(msg) from ex
         return res_dict
 
-    def _opel_association_customer(self):
+    def _association_customer(self):
         response = requests.get(
             "https://api.groupe-psa.com/applications/cvs/v4/mauv/car-associations",
             params={"client_id": self.client_id, "locale": self.culture.replace("_", "-")},
@@ -137,14 +137,15 @@ class InitialSetup:
             raise ConnectionError(f"Vehicle association lookup returned HTTP {response.status_code}.")
         rows = response.json()
         if not isinstance(rows, list) or not rows:
-            raise ValueError("No vehicle associations returned. Check vehicle pairing in myOpel.")
+            raise ValueError("No vehicle associations returned. Check vehicle pairing in the brand app.")
+        brand_code = BRAND[self.package_name]["brand_code"]
         customers = set()
         for row in rows:
             customer = row.get("customer") if isinstance(row, dict) else None
-            if not isinstance(customer, str) or not re.fullmatch(r"(?:OP|OV)-ACNT[0-9]+", customer):
-                raise ValueError("Unrecognized Opel association customer format.")
-            # The controller stores OP and translates to OV for the remote service.
-            customers.add("OP-" + customer.split("-", 1)[1])
+            if not isinstance(customer, str) or not re.fullmatch(r"[A-Z]{2}-ACNT[0-9]+", customer):
+                raise ValueError(f"Unrecognized association customer format: {customer!r}")
+            # The association returns the remote prefix (e.g. OV); store the local brand code.
+            customers.add(brand_code + "-" + customer.split("-", 1)[1])
         if len(customers) != 1:
             raise ValueError("Vehicle associations returned multiple customer IDs.")
         return customers.pop()
@@ -152,7 +153,7 @@ class InitialSetup:
     def connect(self, code, config_prefix=""):
         self.psacc.connect(code)
         if self.customer_id is None:
-            self.customer_id = self._opel_association_customer()
+            self.customer_id = self._association_customer()
             self.psacc.customer_id = self.customer_id
             self.psacc.account_info.customer_id = self.customer_id
         self.psacc.save_config(name=config_prefix + "config.json")

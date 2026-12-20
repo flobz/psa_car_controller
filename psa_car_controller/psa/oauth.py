@@ -156,9 +156,11 @@ class OauthAPIClient(ApiClient):
                                                                collection_formats,
                                                                _preload_content, _request_timeout))
             except ApiException as e:
-                if attempt == 1 or e.reason != 'Unauthorized' or not self.configuration.refresh_callback():
+                if (attempt == 1 or e.status != HTTPStatus.UNAUTHORIZED.value
+                        or not self.configuration.refresh_callback()):
                     raise e
                 # refresh_callback() renewed the manager's session token, but the retry re-reads
                 # configuration.access_token: without re-syncing it here the retry re-sends the
                 # same stale token and 401s identically.
                 self.configuration.access_token = self.configuration.get_manager_access_token()
+        raise RuntimeError("OAuth API retry loop exhausted without returning")

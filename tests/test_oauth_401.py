@@ -62,6 +62,51 @@ class TestCallApiRetryResyncToken(unittest.TestCase):
         config.get_manager_access_token.assert_called_once()
         self.assertEqual("fresh_token", config.access_token)
 
+    def test_retry_uses_numeric_status_not_reason_phrase(self):
+        config = Oauth2PSACCApiConfig()
+        config.access_token = "stale_token"
+        config.refresh_callback = MagicMock(return_value=True)
+        config.get_manager_access_token = MagicMock(return_value="fresh_token")
+        client = OauthAPIClient(config)
+        ok_result = object()
+        with patch.object(ApiClient, "_ApiClient__call_api",
+                          side_effect=[ApiException(status=401, reason=None), ok_result]) as call:
+            result = client.call_api("/user/vehicles/vid/status", "GET")
+
+        self.assertIs(result, ok_result)
+        self.assertEqual(2, call.call_count)
+        config.refresh_callback.assert_called_once()
+        self.assertEqual("fresh_token", config.access_token)
+
+    def test_no_retry_for_non_401_with_unauthorized_reason(self):
+        config = Oauth2PSACCApiConfig()
+        config.refresh_callback = MagicMock(return_value=True)
+        client = OauthAPIClient(config)
+        with patch.object(ApiClient, "_ApiClient__call_api",
+                          side_effect=ApiException(status=403, reason="Unauthorized")) as call:
+            with self.assertRaises(ApiException):
+                client.call_api("/user/vehicles/vid/status", "GET")
+
+        self.assertEqual(1, call.call_count)
+        config.refresh_callback.assert_not_called()
+
+    def test_second_401_is_reraised_without_another_refresh(self):
+        config = Oauth2PSACCApiConfig()
+        config.access_token = "stale_token"
+        config.refresh_callback = MagicMock(return_value=True)
+        config.get_manager_access_token = MagicMock(return_value="fresh_token")
+        client = OauthAPIClient(config)
+        with patch.object(ApiClient, "_ApiClient__call_api",
+                          side_effect=[ApiException(status=401, reason=None),
+                                       ApiException(status=401, reason="Unauthorized")]) as call:
+            with self.assertRaises(ApiException) as raised:
+                client.call_api("/user/vehicles/vid/status", "GET")
+
+        self.assertEqual(401, raised.exception.status)
+        self.assertEqual(2, call.call_count)
+        config.refresh_callback.assert_called_once()
+        config.get_manager_access_token.assert_called_once()
+
     def test_no_retry_when_refresh_callback_fails(self):
         config = Oauth2PSACCApiConfig()
         config.access_token = "stale_token"

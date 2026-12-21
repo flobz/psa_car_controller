@@ -33,8 +33,11 @@ def json_response(json: str, status=200):
 
 @app.route('/get_vehicles')
 def get_vehicules():
+    vehicles = APP.myp.get_vehicles()
+    if vehicles is None:
+        return json_response(json.dumps({"error": "Vehicle discovery failed"}), status=503)
     response = app.response_class(
-        response=json.dumps(APP.myp.get_vehicles(), default=lambda car: car.to_dict()),
+        response=json.dumps(vehicles, default=lambda car: car.to_dict()),
         status=200,
         mimetype='application/json'
     )

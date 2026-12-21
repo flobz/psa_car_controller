@@ -42,7 +42,10 @@ class Charging:
             conn = Database.get_db()
             charge_list = Database.get_all_charge_without_price(conn)
             for charge in charge_list:
-                Charging.set_charge_price(charge, conn, cars.get_car_by_vin(charge.vin))
+                car = cars.get_car_by_vin(charge.vin)
+                if car is None:
+                    car = cars.vehicles_history.get(charge.vin)
+                Charging.set_charge_price(charge, conn, car)
                 Database.set_chargings_price(conn, charge)
             conn.close()
 

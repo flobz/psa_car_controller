@@ -1,9 +1,11 @@
 import json
 import threading
+from copy import copy
 from datetime import datetime, timedelta, timezone
 from json import JSONEncoder
 from hashlib import md5
 from sqlite3.dbapi2 import IntegrityError
+from urllib.parse import parse_qs, urlsplit
 
 from oauth2_client.credentials_manager import ServiceInformation
 from urllib3.exceptions import HTTPError
@@ -49,12 +51,14 @@ class PSAClient:
                                                       realm_info[self.realm]["scheme"], self.country_code)
         self.api_config = Oauth2PSACCApiConfig()
         self.api_config.set_refresh_callback(self.manager.refresh_token_now)
+        self.api_config.set_manager(self.manager)
         self.manager.refresh_token = refresh_token
         self.account_info = AccountInformation(client_id, customer_id, realm, country_code)
         self.remote_access_token = None
         self.vehicles_list = Cars.load_cars(CARS_FILE)
         self.customer_id = customer_id
         self._config_hash = None
+        self._config_lock = threading.Lock()
         self.api_config.verify_ssl = True
         self.api_config.api_key['client_id'] = self.client_id
         self.api_config.api_key['x-introspect-realm'] = self.realm
@@ -81,6 +85,10 @@ class PSAClient:
                                           self.vehicles_list,
                                           self.manager,
                                           remote_credentials)
+
+    @property
+    def vehicles_history(self):
+        return self.vehicles_list.vehicles_history
 
     def get_app_name(self):
         return realm_info[self.realm]['app_name']
@@ -117,7 +125,6 @@ class PSAClient:
                         return res
                 except (ApiException, HTTPError) as ex:
                     logger.error("get_vehicle_info: ApiException: %s", ex, exc_info_debug=True)
-            car.status = res
         return res
 
     def __refresh_vehicle_info(self):
@@ -141,15 +148,98 @@ class PSAClient:
         if self.refresh_thread is None:
             self.__refresh_vehicle_info()
 
+    @staticmethod
+    def _continuation_token(page):
+        links = getattr(page, "links", None)
+        next_link = getattr(links, "next", None)
+        if next_link is None:
+            return None
+        href = getattr(next_link, "href", None)
+        if not isinstance(href, str):
+            raise ValueError("Unsupported vehicles continuation link")
+        parsed = urlsplit(href)
+        if (parsed.scheme not in ("", "http", "https") or parsed.fragment
+                or (parsed.netloc and not parsed.scheme)
+                or not parsed.path.endswith("/user/vehicles")):
+            raise ValueError("Unsupported vehicles continuation link")
+        query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+        tokens = query.get("pageToken")
+        if set(query) != {"pageToken"} or tokens is None or len(tokens) != 1 or not tokens[0]:
+            raise ValueError("Unsupported vehicles continuation token")
+        return tokens[0]
+
+    def _discover_vehicles(self, api):
+        page = api.get_vehicles_by_device()
+        discovered = []
+        continuation_tokens = set()
+        while True:
+            embedded = getattr(page, "embedded", None)
+            vehicles = getattr(embedded, "vehicles", None)
+            if not isinstance(vehicles, list):
+                raise ValueError("Invalid vehicles page")
+            discovered.extend(vehicles)
+            token = self._continuation_token(page)
+            if token is None:
+                return discovered
+            if token in continuation_tokens:
+                raise ValueError("Repeated vehicles continuation token")
+            continuation_tokens.add(token)
+            page = api.get_vehicles_by_device(page_token=token)
+
+    def _stage_vehicles(self, discovered):
+        discovered_vins = {vehicle.vin for vehicle in discovered}
+        if any(not isinstance(vin, str) or not vin for vin in discovered_vins):
+            raise ValueError("Invalid vehicle VIN")
+        existing_by_vin = {car.vin: car for car in self.vehicles_list}
+        staged = copy(self.vehicles_list)
+        staged[:] = []
+        staged.vehicles_history = dict(self.vehicles_list.vehicles_history)
+        for vehicle in discovered:
+            existing = existing_by_vin.get(vehicle.vin)
+            if existing is None:
+                car = Car(vehicle.vin, vehicle.id, vehicle.brand, vehicle.label)
+            else:
+                # Retain shared metadata and status, but stage ID changes until
+                # the new inventory has been persisted successfully.
+                car = copy(existing)
+                if car.vehicle_id != vehicle.id:
+                    logger.warning("Vehicle ID changed !")
+                    car.vehicle_id = vehicle.id
+            staged.add(car)
+        for vin, car in existing_by_vin.items():
+            if vin not in discovered_vins:
+                staged.vehicles_history[vin] = car
+        for vin in discovered_vins:
+            staged.vehicles_history.pop(vin, None)
+        return staged, existing_by_vin
+
+    def _commit_vehicles(self, staged, existing_by_vin):
+        committed = []
+        for staged_car in staged:
+            existing = existing_by_vin.get(staged_car.vin)
+            if existing is None:
+                committed.append(staged_car)
+            else:
+                existing.vehicle_id = staged_car.vehicle_id
+                committed.append(existing)
+        self.vehicles_list[:] = committed
+        self.vehicles_list.vehicles_history.clear()
+        self.vehicles_list.vehicles_history.update(staged.vehicles_history)
+
     def get_vehicles(self):
-        try:
-            res = self.api().get_vehicles_by_device()
-            for vehicle in res.embedded.vehicles:
-                self.vehicles_list.add(Car(vehicle.vin, vehicle.id, vehicle.brand, vehicle.label))
-            self.vehicles_list.save_cars()
-        except (ApiException, HTTPError):
-            logger.exception("get_vehicles:")
-        return self.vehicles_list
+        # Discovery and inventory writes share one lock so an older discovery cannot
+        # overwrite a newer result. Nothing shared is mutated until every page and
+        # the staged atomic save have succeeded.
+        with self.vehicles_list.lock:
+            try:
+                discovered = self._discover_vehicles(self.api())
+                staged, existing_by_vin = self._stage_vehicles(discovered)
+                staged.save_cars()
+                self._commit_vehicles(staged, existing_by_vin)
+            except (ApiException, HTTPError, ValueError, TypeError, AttributeError, OSError):
+                logger.exception("get_vehicles:")
+                return None
+            return self.vehicles_list
 
     def get_charge_status(self, vin):
         data = self.get_vehicle_info(vin)
@@ -157,15 +247,16 @@ class PSAClient:
         return status
 
     def save_config(self, name=None, force=False):
-        if name is None:
-            name = self.config_file
-        config_str = json.dumps(self, cls=PSAClientEncoder, sort_keys=True, indent=4).encode("utf8")
-        new_hash = md5(config_str).hexdigest()
-        if force or self._config_hash != new_hash:
-            with open(name, "wb") as f:
-                f.write(config_str)
-            self._config_hash = new_hash
-            logger.info("save config change")
+        with self._config_lock:
+            if name is None:
+                name = self.config_file
+            config_str = json.dumps(self, cls=PSAClientEncoder, sort_keys=True, indent=4).encode("utf8")
+            new_hash = md5(config_str).hexdigest()
+            if force or self._config_hash != new_hash:
+                with open(name, "wb") as f:
+                    f.write(config_str)
+                self._config_hash = new_hash
+                logger.info("save config change")
 
     @staticmethod
     def load_config(name="config.json"):

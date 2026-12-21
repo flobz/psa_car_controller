@@ -96,12 +96,12 @@ class PSACarController(metaclass=Singleton):
             logger.info("offline mode")
             self.is_good = True
         else:
-            self.is_good = False
             self.is_good = self.myp.manager.refresh_token_now()
             vehicles = self.myp.get_vehicles() if self.is_good else None
-            self.is_good = vehicles is not None
-            if self.is_good:
+            if vehicles is not None:
                 logger.info(str(vehicles))
+            elif self.is_good:
+                logger.warning("Vehicle discovery failed; the app stays enabled")
             else:
                 if self.args.web_conf:
                     logger.error("Please reconnect by going to config web page")

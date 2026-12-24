@@ -3,8 +3,9 @@ from enum import Enum
 
 
 class ChargingMode(Enum):
-    AC = "slow"
-    DC = "fast"
+    # Values sent by the API and stored in the battery table
+    AC = "Slow"
+    DC = "Quick"
     UNKNOWN = "unknown"
 
     @classmethod

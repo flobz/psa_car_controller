@@ -2,7 +2,7 @@ from unittest.mock import MagicMock, patch
 
 from psa_car_controller.psa.connected_car_api import Vehicles, ApiClient
 from psa_car_controller.psa.connected_car_api.models.doors_state import DoorsState
-from psa_car_controller.psa.constants import DISCONNECTED
+from psa_car_controller.psa.constants import DISCONNECTED, INPROGRESS
 from psa_car_controller.psacc.model.car import Car, Cars
 from tests.data.car_status import ELECTRIC_CAR_STATUS
 
@@ -10,7 +10,7 @@ import unittest
 
 from paho.mqtt.client import MQTTMessage
 
-from psa_car_controller.psa.RemoteClient import MQTT_EVENT_TOPIC
+from psa_car_controller.psa.RemoteClient import MQTT_EVENT_TOPIC, CHARGE_START_WAKEUP_DELAY
 from tests.utils import get_rc
 
 message_without_precond = b'{"date":"2022-03-30T12:00:52Z","etat_res_elec":0,"precond_state":{},"charging_state":{"program":{' \
@@ -34,20 +34,51 @@ message_without_charge_info = b'{"date":"2022-03-30T13:18:56Z","etat_res_elec":5
 
 class TestUnit(unittest.TestCase):
 
-    @patch('time.sleep', return_value=None)
-    def test_fix_not_updated_api(self, patched_time_sleep):
-        # GIVEN
+    @staticmethod
+    def rc_with_car_status(charging_status):
         remote_client = get_rc()
-        vin = "myvin"
         car = Car("a", "b", "c")
         car.status = ApiClient()._ApiClient__deserialize(ELECTRIC_CAR_STATUS, "Status")
-        car.status.get_energy('Electric').charging.status = DISCONNECTED
+        car.status.get_energy('Electric').charging.status = charging_status
         remote_client.vehicles_list.get_car_by_vin = MagicMock(return_value=car)
         remote_client.wakeup = MagicMock()
+        return remote_client
+
+    @patch('psa_car_controller.psa.RemoteClient.threading.Timer')
+    def test_fix_not_updated_api(self, timer):
+        # GIVEN
+        remote_client = self.rc_with_car_status(DISCONNECTED)
+        vin = "myvin"
         # WHEN
-        remote_client._fix_not_updated_api({'remaining_time': 1}, vin)
-        # THEN
+        remote_client._fix_not_updated_api({'remaining_time': 1, 'rate': 64}, vin)
+        # THEN the wakeup is delayed off the mqtt thread, then sent once the delay is over
+        remote_client.wakeup.assert_not_called()
+        delay, callback, args = timer.call_args.args
+        self.assertEqual(CHARGE_START_WAKEUP_DELAY, delay)
+        callback(*args)
         remote_client.wakeup.assert_called_once_with(vin)
+
+    @patch('psa_car_controller.psa.RemoteClient.threading.Timer')
+    def test_fix_not_updated_api_ignores_stale_remaining_time(self, timer):
+        remote_client = self.rc_with_car_status(DISCONNECTED)
+        remote_client._fix_not_updated_api({'remaining_time': 635, 'rate': 0}, "myvin")
+        timer.assert_not_called()
+
+    @patch('psa_car_controller.psa.RemoteClient.threading.Timer')
+    def test_fix_not_updated_api_schedules_one_wakeup_per_burst(self, timer):
+        remote_client = self.rc_with_car_status(DISCONNECTED)
+        for _ in range(3):
+            remote_client._fix_not_updated_api({'remaining_time': 200, 'rate': 64}, "myvin")
+        self.assertEqual(1, timer.call_count)
+
+    @patch('psa_car_controller.psa.RemoteClient.threading.Timer')
+    def test_fix_not_updated_api_skips_wakeup_when_status_caught_up(self, timer):
+        remote_client = self.rc_with_car_status(DISCONNECTED)
+        remote_client._fix_not_updated_api({'remaining_time': 200, 'rate': 64}, "myvin")
+        remote_client.vehicles_list.get_car_by_vin().status.get_energy('Electric').charging.status = INPROGRESS
+        _, callback, args = timer.call_args.args
+        callback(*args)
+        remote_client.wakeup.assert_not_called()
 
     def test_message_without_precond(self):
         remote_client = get_rc()

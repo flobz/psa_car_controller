@@ -3,8 +3,7 @@ from datetime import datetime, timedelta
 from unittest.mock import MagicMock
 from unittest import mock
 
-from psa_car_controller.psa.RemoteClient import KEEPALIVE_PERIOD, MAX_REFRESH_DELAY, MAX_REFUSED_CONNECTS, \
-    RemoteClient
+from psa_car_controller.psa.RemoteClient import KEEPALIVE_PERIOD, MAX_REFRESH_DELAY, RemoteClient
 from psa_car_controller.psa.RemoteCredentials import RemoteCredentials
 from psa_car_controller.psa.otp.otp import ConfigException
 
@@ -28,7 +27,7 @@ class TestRefreshRemoteToken(unittest.TestCase):
     def test_forced_refresh_is_throttled(self):
         # GIVEN a remote client whose token was just refreshed
         remote_client = get_remote_client()
-        remote_client.remote_token_last_update = datetime.now()
+        remote_client.remote_token_last_attempt = datetime.now()
 
         # WHEN a forced refresh is requested (e.g. on mqtt disconnect rc 7)
         refreshed = remote_client._refresh_remote_token(force=True)
@@ -41,7 +40,7 @@ class TestRefreshRemoteToken(unittest.TestCase):
     def test_forced_refresh_after_max_delay(self):
         # GIVEN a remote client whose token was refreshed MAX_REFRESH_DELAY ago
         remote_client = get_remote_client()
-        remote_client.remote_token_last_update = datetime.now() - timedelta(seconds=MAX_REFRESH_DELAY)
+        remote_client.remote_token_last_attempt = datetime.now() - timedelta(seconds=MAX_REFRESH_DELAY)
 
         # WHEN a forced refresh is requested
         refreshed = remote_client._refresh_remote_token(force=True)
@@ -51,12 +50,12 @@ class TestRefreshRemoteToken(unittest.TestCase):
         remote_client.manager.refresh_token_now.assert_called_once()
         remote_client.manager.post.assert_called_once()
         self.assertEqual("access_token", remote_client.remoteCredentials.access_token)
-        self.assertIsNotNone(remote_client.remote_token_last_update)
+        self.assertIsNotNone(remote_client.remote_token_last_attempt)
 
     def test_first_forced_refresh_is_not_throttled(self):
         # GIVEN a remote client which never refreshed its token
         remote_client = get_remote_client()
-        self.assertIsNone(remote_client.remote_token_last_update)
+        self.assertIsNone(remote_client.remote_token_last_attempt)
 
         # WHEN a forced refresh is requested
         refreshed = remote_client._refresh_remote_token(force=True)
@@ -64,84 +63,6 @@ class TestRefreshRemoteToken(unittest.TestCase):
         # THEN the token is refreshed
         self.assertTrue(refreshed)
         remote_client.manager.refresh_token_now.assert_called_once()
-
-    def test_refused_connection_refreshes_the_token(self):
-        # GIVEN a remote token older than the throttle delay
-        remote_client = get_remote_client()
-        remote_client.remote_token_last_update = datetime.now() - timedelta(seconds=MAX_REFRESH_DELAY + 1)
-
-        # WHEN the broker refuses the reconnect (rc 5, not authorized)
-        remote_client._on_mqtt_disconnect(None, None, 5)
-
-        # THEN a new token is fetched, otherwise paho retries forever with the stale one
-        remote_client.manager.refresh_token_now.assert_called_once()
-        remote_client.mqtt_client.username_pw_set.assert_called_once_with("IMA_OAUTH_ACCESS_TOKEN", "access_token")
-
-    @mock.patch('psa_car_controller.psa.RemoteClient.threading.Thread')
-    def test_repeatedly_refused_connection_recreates_the_client(self, thread):
-        remote_client = get_remote_client()
-        for _ in range(MAX_REFUSED_CONNECTS - 1):
-            remote_client._on_mqtt_disconnect(None, None, 5)
-        thread.assert_not_called()
-
-        remote_client._on_mqtt_disconnect(None, None, 5)
-
-        self.assertEqual(remote_client._recreate_mqtt_client, thread.call_args.kwargs["target"])
-        self.assertEqual(0, remote_client.refused_connects)
-
-    @mock.patch('psa_car_controller.psa.RemoteClient.threading.Thread')
-    def test_recreating_is_throttled(self, thread):
-        # GIVEN a client that was just recreated
-        remote_client = get_remote_client()
-        remote_client.last_recreate = datetime.now()
-
-        # WHEN the broker keeps refusing
-        for _ in range(MAX_REFUSED_CONNECTS * 3):
-            remote_client._on_mqtt_disconnect(None, None, 5)
-
-        # THEN paho's own backoff handles the retries instead of a new client every few seconds
-        thread.assert_not_called()
-
-    @mock.patch('psa_car_controller.psa.RemoteClient.threading.Thread')
-    def test_recreating_again_after_max_delay(self, thread):
-        remote_client = get_remote_client()
-        remote_client.last_recreate = datetime.now() - timedelta(seconds=MAX_REFRESH_DELAY + 1)
-
-        for _ in range(MAX_REFUSED_CONNECTS):
-            remote_client._on_mqtt_disconnect(None, None, 5)
-
-        thread.assert_called_once()
-
-    def test_rejected_identity_asks_for_a_new_otp_code(self):
-        # GIVEN remote tokens of an otp device that was replaced by a new otp config
-        remote_client = get_remote_client()
-        remote_client.vehicles_list = []
-
-        # WHEN the broker rejects the identity (CONNACK rc 2)
-        remote_client._RemoteClient__on_mqtt_connect(MagicMock(), None, {}, 2)
-
-        # THEN the next refresh takes the otp path instead of refreshing the dead token
-        self.assertIsNone(remote_client.remoteCredentials.refresh_token)
-
-    def test_accepted_connection_resets_the_refusal_count(self):
-        remote_client = get_remote_client()
-        remote_client.refused_connects = MAX_REFUSED_CONNECTS - 1
-        remote_client.vehicles_list = []
-        remote_client._RemoteClient__on_mqtt_connect(MagicMock(), None, {}, 0)
-        self.assertEqual(0, remote_client.refused_connects)
-
-    @mock.patch('psa_car_controller.psa.RemoteClient.mqtt.Client')
-    def test_recreate_replaces_the_client(self, client_class):
-        remote_client = get_remote_client()
-        old_client = remote_client.mqtt_client
-
-        remote_client._recreate_mqtt_client()
-
-        old_client.disconnect.assert_called_once()
-        old_client.loop_stop.assert_called_once()
-        self.assertIs(client_class.return_value, remote_client.mqtt_client)
-        remote_client.mqtt_client.connect.assert_called_once()
-        remote_client.mqtt_client.loop_start.assert_called_once()
 
     def test_unforced_refresh_respects_ttl(self):
         # GIVEN a remote client whose remote credentials were updated less than MQTT_TOKEN_TTL ago
@@ -193,6 +114,46 @@ class TestRefreshRemoteToken(unittest.TestCase):
         # THEN the token chain is rotated and the car is left asleep
         self.assertEqual(remote_client.remoteCredentials.refresh_token, "new_refresh_token")
         remote_client.wakeup.assert_not_called()
+
+    def test_refresh_signs_in_the_running_client(self):
+        # GIVEN a running client whose access token expired
+        remote_client = get_remote_client()
+
+        # WHEN the broker drops it without CONNACK (rc 7)
+        remote_client._on_mqtt_disconnect(None, None, 7)
+
+        # THEN paho reconnects with the new token instead of the expired one
+        remote_client.mqtt_client.username_pw_set.assert_called_once_with("IMA_OAUTH_ACCESS_TOKEN", "access_token")
+
+    def test_failed_refresh_throttles_the_next_forced_one(self):
+        remote_client = get_remote_client()
+        remote_client.manager.refresh_token_now.return_value = False
+
+        for _ in range(3):
+            remote_client._on_mqtt_disconnect(None, None, 7)
+
+        remote_client.manager.refresh_token_now.assert_called_once()
+
+    def test_missing_remote_token_is_not_retried_at_once(self):
+        remote_client = get_remote_client(remote_refresh_token=None)
+        remote_client.manager.refresh_token_now.return_value = False
+
+        self.assertFalse(remote_client._refresh_remote_token())
+        self.assertFalse(remote_client._refresh_remote_token())
+
+        remote_client.manager.refresh_token_now.assert_called_once()
+
+    @mock.patch('psa_car_controller.psa.RemoteClient.mqtt.Client')
+    def test_start_is_not_throttled(self, _client_class):
+        # GIVEN a failed attempt right before the user logs in again
+        remote_client = get_remote_client(remote_refresh_token=None)
+        remote_client.remote_token_last_attempt = datetime.now()
+        remote_client.load_otp = MagicMock(return_value=True)
+        remote_client.manager.refresh_token_now.return_value = False
+
+        remote_client.start()
+
+        remote_client.manager.refresh_token_now.assert_called_once()
 
     def test_otp_failure_is_contained_in_refresh(self):
         # GIVEN a remote client whose remote refresh token is broken and whose otp

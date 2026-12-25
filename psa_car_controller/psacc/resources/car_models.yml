@@ -420,6 +420,14 @@
   max_elec_consumption: 70
   max_fuel_consumption: 0
 - !CarModel
+  name: Grandland Electric
+  battery_power: 73
+  fuel_capacity: 0
+  abrp_name: opel:grandland:25:74
+  reg: VXKKCZKZ0S
+  max_elec_consumption: 70
+  max_fuel_consumption: 0  
+- !CarModel
   name: C3 Aircross
   battery_power: 0
   fuel_capacity: 45
@@ -622,6 +630,14 @@
   fuel_capacity: 55
   abrp_name:
   reg: VR3KBDGK9S
+  max_elec_consumption: 70
+  max_fuel_consumption: 30
+- !CarModel
+  name: C5 Aircross II Plug-in Hybrid 195ch-225ch
+  battery_power: 17.8
+  fuel_capacity: 55
+  abrp_name:
+  reg: VR7KBDGK6S
   max_elec_consumption: 70
   max_fuel_consumption: 30
 - !CarModel

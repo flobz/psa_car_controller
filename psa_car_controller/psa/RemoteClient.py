@@ -354,7 +354,7 @@ class RemoteClient:
     def horn(self, vin, count):
         msg = self.mqtt_request(vin, {"nb_horn": count, "action": "activate"}, "/Horn")
         logger.info(msg)
-        self.mqtt_client.publish(msg)
+        self.publish(msg)
 
     def lights(self, vin, duration: int):
         msg = self.mqtt_request(vin, {"action": "activate", "duration": duration}, "/Lights")

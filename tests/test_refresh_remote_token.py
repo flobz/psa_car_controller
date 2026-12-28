@@ -1,3 +1,4 @@
+import json
 import unittest
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock
@@ -144,6 +145,19 @@ class TestRefreshRemoteToken(unittest.TestCase):
         with self.assertRaises(ConfigException):
             with mock.patch("psa_car_controller.psa.RemoteClient.load_otp", return_value=None):
                 remote_client.get_otp_code()
+
+    def test_horn_publishes_message(self):
+        # GIVEN a remote client with a valid token
+        remote_client = get_remote_client()
+        remote_client.account_info.get_mqtt_customer_id.return_value = "customer_id"
+
+        # WHEN the horn is requested
+        remote_client.horn("vin", 1)
+
+        # THEN the topic and the json message are sent
+        topic, message = remote_client.mqtt_client.publish.call_args[0]
+        self.assertTrue(topic.endswith("/Horn"))
+        self.assertEqual({"nb_horn": 1, "action": "activate"}, json.loads(message)["req_parameters"])
 
 
 if __name__ == '__main__':

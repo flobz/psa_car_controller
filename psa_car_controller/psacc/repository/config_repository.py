@@ -116,10 +116,15 @@ class ElectricityPriceConfig(BaseModel):
         local_date = utc_to_local(date)
         if self.night_price is None:
             return self.day_price
-        if self.compare_hour(local_date, self.night_hour_start.hours, self.night_hour_start.minutes) or \
-                not self.compare_hour(local_date, self.night_hour_end.hours, self.night_hour_end.minutes):
-            return self.night_price
-        return self.day_price
+        start, end = self.night_hour_start, self.night_hour_end
+        after_start = self.compare_hour(local_date, start.hours, start.minutes)
+        before_end = not self.compare_hour(local_date, end.hours, end.minutes)
+        if (start.hours, start.minutes) < (end.hours, end.minutes):
+            # the night price starts after midnight, ex: 0h30 to 5h30
+            is_night = after_start and before_end
+        else:
+            is_night = after_start or before_end
+        return self.night_price if is_night else self.day_price
 
     def _get_dc_charge_price(self, charge: Charge, battery_charge_curves: List[BatteryChargeCurve]):
         max_consumption = sum(battery_charge_curve.speed for battery_charge_curve in battery_charge_curves)

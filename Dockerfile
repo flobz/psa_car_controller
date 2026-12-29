@@ -27,5 +27,9 @@ RUN pip3 install --break-system-packages playwright 2>/dev/null && \
     playwright install --with-deps --only-shell chromium 2>/dev/null || \
     echo "Playwright not available on this architecture, headless auth will use manual fallback"
 
+# Serve the Bootstrap stylesheets from the app instead of a CDN (works behind a strict Content-Security-Policy)
+COPY /docker_files/bundle_bootstrap.py /tmp/bundle_bootstrap.py
+RUN python3 /tmp/bundle_bootstrap.py && rm /tmp/bundle_bootstrap.py
+
 COPY /docker_files/init.sh /init.sh
 CMD /init.sh

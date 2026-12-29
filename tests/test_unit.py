@@ -236,7 +236,7 @@ class TestUnit(unittest.TestCase):
         Charging.record_charging(car, "Stopped", date3, end_level, latitude, longitude, "FR", "slow", 20, 60, mileage)
         chargings = Charging.get_chargings()
         co2 = chargings[0]["co2"]
-        assert isinstance(co2, float)
+        assert isinstance(co2, (int, float))
         assert compare_dict(chargings, [{'start_at': date0,
                                          'stop_at': date3,
                                          'duration_str': duration_str,

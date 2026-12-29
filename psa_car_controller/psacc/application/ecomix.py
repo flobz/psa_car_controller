@@ -24,10 +24,8 @@ class Ecomix:
     @staticmethod
     def get_data_france(start: datetime, end: datetime) -> Union[float, None]:
         # eco2mix gives 96 values a day, one for each quarter of an hour in French time
-        start = start.astimezone(FRENCH_TIMEZONE)
-        end = end.astimezone(FRENCH_TIMEZONE)
-        start_str = start.strftime("%d/%m/%Y")
-        end_str = end.strftime("%d/%m/%Y")
+        start_str = start.astimezone(FRENCH_TIMEZONE).strftime("%d/%m/%Y")
+        end_str = end.astimezone(FRENCH_TIMEZONE).strftime("%d/%m/%Y")
         try:
             res = requests.get(
                 f"https://eco2mix.rte-france.com/curves/eco2mixWeb?type=co2&&dateDeb={start_str}"
@@ -42,13 +40,17 @@ class Ecomix:
             logger.exception("get_data_france: ")
             return None
         etree = ElT.fromstring(res.text)
-        period_start = (start.strftime("%Y-%m-%d"), start.hour * 4 + start.minute // 15)
-        period_end = (end.strftime("%Y-%m-%d"), end.hour * 4 + end.minute // 15)
+        values = {(day.attrib["date"], int(valeur.attrib["periode"])): valeur.text
+                  for day in etree.iter("mixtr") for valeur in day.iter("valeur")}
         co2_per_kw = []
-        for day in etree.iter("mixtr"):
-            for valeur in day.iter("valeur"):
-                if period_start <= (day.attrib["date"], int(valeur.attrib["periode"])) <= period_end:
-                    co2_per_kw.append(int(valeur.text))
+        # each quarter is converted on its own, because French time goes back one hour in autumn
+        quarter = start.replace(minute=start.minute // 15 * 15, second=0, microsecond=0)
+        while quarter < end:
+            french_time = quarter.astimezone(FRENCH_TIMEZONE)
+            period = (french_time.strftime("%Y-%m-%d"), french_time.hour * 4 + french_time.minute // 15)
+            if period in values:
+                co2_per_kw.append(int(values[period]))
+            quarter += timedelta(minutes=15)
         try:
             return mean(co2_per_kw)
         except StatisticsError:

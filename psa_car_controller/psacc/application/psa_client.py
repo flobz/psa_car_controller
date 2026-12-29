@@ -30,6 +30,12 @@ DEFAULT_CONFIG_FILENAME = "config.json"
 logger = CustomLogger.getLogger(__name__)
 
 
+def describe_http_error(error: HTTPError) -> str:
+    """The PSA API not answering (timeout, dropped connection) in one line: after its retries urllib3 raises
+    MaxRetryError, whose reason is the last failure."""
+    return str(getattr(error, "reason", None) or error)
+
+
 class PSAClient:
     def connect(self, code: str):
         self.manager.connect_with_code(code)
@@ -115,7 +121,10 @@ class PSAClient:
                         if self._record_enabled:
                             self.record_info(car)
                         return res
-                except (ApiException, HTTPError) as ex:
+                except HTTPError as ex:
+                    logger.warning("get_vehicle_info: the PSA API did not answer: %s", describe_http_error(ex),
+                                   exc_info_debug=True)
+                except ApiException as ex:
                     logger.error("get_vehicle_info: ApiException: %s", ex, exc_info_debug=True)
             car.status = res
         return res
@@ -147,7 +156,11 @@ class PSAClient:
             for vehicle in res.embedded.vehicles:
                 self.vehicles_list.add(Car(vehicle.vin, vehicle.id, vehicle.brand, vehicle.label))
             self.vehicles_list.save_cars()
-        except (ApiException, HTTPError):
+        except HTTPError as ex:
+            # a timeout or dropped connection is an outage on the PSA side, the traceback adds nothing
+            logger.warning("get_vehicles: the PSA API did not answer: %s", describe_http_error(ex),
+                           exc_info_debug=True)
+        except ApiException:
             logger.exception("get_vehicles:")
         return self.vehicles_list
 

@@ -75,7 +75,9 @@ class ChargeControl:
         scheduled_hour, scheduled_minute = self.psacc.remote_client.get_charge_hour(self.vin)
         minutes_passed = now.hour * 60 + now.minute
         scheduled_minute_of_day = scheduled_hour * 60 + scheduled_minute
-        return minutes_passed < scheduled_minute_of_day and scheduled_minute_of_day - minutes_passed < 30
+        # modulo, because the scheduled time can be after midnight
+        minutes_left = (scheduled_minute_of_day - minutes_passed) % (24 * 60)
+        return 0 < minutes_left < 30
 
     def process(self):
         now = datetime.now()

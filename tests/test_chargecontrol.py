@@ -2,6 +2,7 @@ import logging
 import unittest
 import datetime
 from time import sleep
+from unittest.mock import MagicMock, patch
 
 from psa_car_controller.common.mylogger import my_logger
 from psa_car_controller.psa.constants import INPROGRESS, STOPPED
@@ -113,6 +114,31 @@ class TestChargeControl(unittest.TestCase):
         self.assertTrue(expectations["stopped_charge"], "charge_now(..., False) should be called to stop the charge")
         self.assertTrue(expectations["postponed_charge"], "change_charge_hour(...) should be called to postpone "
                                                           "the charge until the next day")
+
+    def test_postpone_around_midnight(self):
+        # now, scheduled time, expected new scheduled time
+        for now, scheduled, expected in (((14, 40), (15, 0), (13, 0)),
+                                         ((23, 40), (0, 0), (22, 0)),
+                                         ((23, 50), (0, 10), (22, 0)),
+                                         ((0, 5), (0, 20), (23, 0)),
+                                         ((23, 50), (0, 30), None),
+                                         ((0, 10), (23, 50), None)):
+            with self.subTest(now=now, scheduled=scheduled):
+                psacc = MagicMock()
+                psacc.remote_client.get_charge_hour.return_value = scheduled
+                energy = psacc.vehicles_list.get_car_by_vin().get_status().get_energy()
+                energy.level = 85
+                energy.charging.status = STOPPED
+                energy.updated_at = datetime.datetime.now(datetime.timezone.utc)
+                charge_control = ChargeControl(psacc, "123", 80, None)
+                with patch("psa_car_controller.psacc.application.charge_control.datetime",
+                           wraps=datetime.datetime) as mock_datetime:
+                    mock_datetime.now.return_value = datetime.datetime(2026, 6, 15, *now)
+                    charge_control.process()
+                if expected is None:
+                    psacc.remote_client.change_charge_hour.assert_not_called()
+                else:
+                    psacc.remote_client.change_charge_hour.assert_called_once_with("123", *expected)
 
 
 if __name__ == '__main__':

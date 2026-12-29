@@ -40,7 +40,8 @@ class TestUnit(unittest.TestCase):
         car = Car("a", "b", "c")
         car.status = ApiClient()._ApiClient__deserialize(ELECTRIC_CAR_STATUS, "Status")
         car.status.get_energy('Electric').charging.status = charging_status
-        remote_client.vehicles_list.get_car_by_vin = MagicMock(return_value=car)
+        remote_client.vehicles_list = MagicMock()
+        remote_client.vehicles_list.get_car_by_vin.return_value = car
         remote_client.wakeup = MagicMock()
         return remote_client
 
@@ -52,6 +53,7 @@ class TestUnit(unittest.TestCase):
         # WHEN
         remote_client._fix_not_updated_api({'remaining_time': 1, 'rate': 64}, vin)
         # THEN the wakeup is delayed off the mqtt thread, then sent once the delay is over
+        timer.return_value.start.assert_called_once()
         remote_client.wakeup.assert_not_called()
         delay, callback, args = timer.call_args.args
         self.assertEqual(CHARGE_START_WAKEUP_DELAY, delay)
@@ -79,6 +81,29 @@ class TestUnit(unittest.TestCase):
         _, callback, args = timer.call_args.args
         callback(*args)
         remote_client.wakeup.assert_not_called()
+
+    @patch('psa_car_controller.psa.RemoteClient.threading.Timer')
+    def test_fix_not_updated_api_cancels_wakeup_when_charge_stops(self, timer):
+        remote_client = self.rc_with_car_status(DISCONNECTED)
+        remote_client._fix_not_updated_api({'rate': 64}, "myvin")
+        remote_client._fix_not_updated_api(None, "myvin")
+        timer.return_value.cancel.assert_not_called()
+
+        remote_client._fix_not_updated_api({'rate': 0}, "myvin")
+
+        timer.return_value.cancel.assert_called_once()
+        remote_client._fix_not_updated_api({'rate': 64}, "myvin")
+        self.assertEqual(2, timer.call_count)
+
+    @patch('psa_car_controller.psa.RemoteClient.threading.Timer')
+    def test_stop_cancels_pending_charge_wakeup(self, timer):
+        remote_client = self.rc_with_car_status(DISCONNECTED)
+        remote_client._fix_not_updated_api({'rate': 64}, "myvin")
+
+        remote_client.stop()
+
+        timer.return_value.cancel.assert_called_once()
+        self.assertFalse(remote_client.pending_charge_wakeups)
 
     def test_message_without_precond(self):
         remote_client = get_rc()

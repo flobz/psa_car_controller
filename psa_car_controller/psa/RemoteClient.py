@@ -76,7 +76,8 @@ class RemoteClient:
         self._lock = threading.Lock()
         self.update_thread: threading.Timer = None
         self.remote_token_last_attempt: Optional[datetime] = None
-        self.pending_charge_wakeups = set()
+        self.remote_token_refreshed = False
+        self.pending_charge_wakeups = {}
         self.mqtt_refusals = 0
         self.mqtt_rebuilt_at: Optional[float] = None
 
@@ -138,8 +139,11 @@ class RemoteClient:
                 if "return_code" not in data:
                     logger.debug("mqtt msg hasn't return code")
                 elif data["return_code"] == "400":
-                    self._refresh_remote_token(force=True)
-                    if self.last_request:
+                    if not self._refresh_remote_token(force=True):
+                        # not kept for later: a command that runs minutes late would surprise the user
+                        self.last_request = None
+                        logger.error("Last request was rejected and can't be sent again: remote token refresh failed")
+                    elif self.last_request:
                         logger.warning("last request is send again, token was expired")
                         last_request = self.last_request
                         self.last_request = None
@@ -194,18 +198,26 @@ class RemoteClient:
         logger.debug("lock state of %s set from mqtt: %s", car.vin, lock_state)
 
     def _fix_not_updated_api(self, charge_info, vin):
-        # only the rate tells a running charge: some cars keep reporting a stale remaining_time
-        if charge_info is None or charge_info.get('rate', 0) == 0 or not self._status_misses_charge(vin):
+        if charge_info is None:
             return
-        if vin in self.pending_charge_wakeups:
+        # only the rate tells a running charge: some cars keep reporting a stale remaining_time
+        if charge_info.get('rate', 0) == 0:
+            self._cancel_charge_wakeup(vin)
+            return
+        if vin in self.pending_charge_wakeups or not self._status_misses_charge(vin):
             return
         # fix a psa server bug where charge beginning without status api being properly updated
         logger.warning("charge begin but API isn't updated")
-        self.pending_charge_wakeups.add(vin)
         # waiting in this paho callback would block the network loop and make the broker drop us
         timer = threading.Timer(CHARGE_START_WAKEUP_DELAY, self._wakeup_if_status_misses_charge, [vin])
         timer.daemon = True
+        self.pending_charge_wakeups[vin] = timer
         timer.start()
+
+    def _cancel_charge_wakeup(self, vin):
+        timer = self.pending_charge_wakeups.pop(vin, None)
+        if timer:
+            timer.cancel()
 
     def _status_misses_charge(self, vin) -> bool:
         try:
@@ -216,8 +228,9 @@ class RemoteClient:
             return False
 
     def _wakeup_if_status_misses_charge(self, vin):
-        self.pending_charge_wakeups.discard(vin)
-        if not self._status_misses_charge(vin):
+        # cancel() doesn't stop a timer that is already firing
+        cancelled = self.pending_charge_wakeups.pop(vin, None) is None
+        if cancelled or not self._status_misses_charge(vin):
             return
         try:
             self.wakeup(vin)
@@ -246,6 +259,8 @@ class RemoteClient:
         return False
 
     def stop(self):
+        for vin in list(self.pending_charge_wakeups):
+            self._cancel_charge_wakeup(vin)
         if self.mqtt_client:
             logger.info("stop mqtt...")
             self.mqtt_client.on_disconnect = None
@@ -293,18 +308,19 @@ class RemoteClient:
                 last_update: datetime = self.remoteCredentials.last_update
                 if (datetime.now() - last_update).total_seconds() < MQTT_TOKEN_TTL:
                     return True
-            if (force or bad_remote_token) and self.remote_token_last_attempt is not None:
+            if (force or not self.remote_token_refreshed) and self.remote_token_last_attempt is not None:
                 # throttle forced refreshes (e.g. one per paho reconnect attempt on rc 7):
                 # a stale token makes the broker drop the socket, and paho retries at most every
                 # MAX_REFRESH_DELAY seconds, so refreshing more often than that is either
                 # useless (network outage: the token isn't the problem) or harmful
                 # (it burns the refresh_token_now() rate limit: 6 per 30 min).
-                # Counted from the last attempt, not the last success: failed attempts burn the limit too.
+                # Failed attempts burn the limit too, so after a failure every caller has to wait.
                 since_last_attempt = (datetime.now() - self.remote_token_last_attempt).total_seconds()
                 if since_last_attempt < MAX_REFRESH_DELAY:
                     logger.debug("remote token refresh tried %.0fs ago, skipping", since_last_attempt)
-                    return not bad_remote_token
+                    return self.remote_token_refreshed
             self.remote_token_last_attempt = datetime.now()
+            self.remote_token_refreshed = False
             try:
                 if not self.manager.refresh_token_now():
                     logger.error("Can't refresh remote token: access token refresh failed")
@@ -333,6 +349,7 @@ class RemoteClient:
                     self._get_remote_access_token(otp_code)
                 # paho reconnects the running client with the credentials set here
                 self.mqtt_client.username_pw_set("IMA_OAUTH_ACCESS_TOKEN", self.remoteCredentials.access_token)
+                self.remote_token_refreshed = True
                 return True
             except RateLimitException as e:
                 logger.error("Can't refresh remote token please wait... %s", e)

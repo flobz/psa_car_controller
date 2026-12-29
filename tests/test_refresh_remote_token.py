@@ -4,7 +4,8 @@ from datetime import datetime, timedelta
 from unittest.mock import MagicMock
 from unittest import mock
 
-from psa_car_controller.psa.RemoteClient import KEEPALIVE_PERIOD, MAX_REFRESH_DELAY, MQTT_TOKEN_TTL, RemoteClient
+from psa_car_controller.psa.RemoteClient import KEEPALIVE_PERIOD, MAX_REFRESH_DELAY, MQTT_RESP_TOPIC, \
+    MQTT_TOKEN_TTL, RemoteClient
 from psa_car_controller.psa.RemoteCredentials import RemoteCredentials
 from psa_car_controller.psa.otp.otp import ConfigException
 
@@ -28,7 +29,8 @@ class TestRefreshRemoteToken(unittest.TestCase):
     def test_forced_refresh_is_throttled(self):
         # GIVEN a remote client whose token was just refreshed
         remote_client = get_remote_client()
-        remote_client.remote_token_last_attempt = datetime.now()
+        remote_client._refresh_remote_token(force=True)
+        remote_client.manager.reset_mock()
 
         # WHEN a forced refresh is requested (e.g. on mqtt disconnect rc 7)
         refreshed = remote_client._refresh_remote_token(force=True)
@@ -158,9 +160,52 @@ class TestRefreshRemoteToken(unittest.TestCase):
         remote_client.manager.refresh_token_now.return_value = False
 
         for _ in range(3):
-            remote_client._on_mqtt_disconnect(None, None, 7)
+            self.assertFalse(remote_client._refresh_remote_token(force=True))
 
         remote_client.manager.refresh_token_now.assert_called_once()
+
+    def test_failed_refresh_throttles_commands(self):
+        # GIVEN an expired access token and an auth server that is down
+        remote_client = get_remote_client()
+        remote_client.manager.refresh_token_now.return_value = False
+
+        # WHEN commands are sent
+        for _ in range(3):
+            self.assertFalse(remote_client.publish(MagicMock()))
+
+        # THEN they don't use up the rate limit and nothing is sent with the expired token
+        remote_client.manager.refresh_token_now.assert_called_once()
+        remote_client.mqtt_client.publish.assert_not_called()
+
+        # AND a command works again once the delay is over
+        remote_client.manager.refresh_token_now.return_value = True
+        remote_client.remote_token_last_attempt -= timedelta(seconds=MAX_REFRESH_DELAY)
+        self.assertTrue(remote_client.publish(MagicMock()))
+
+    def test_failed_refresh_keeps_a_valid_token_usable(self):
+        remote_client = get_remote_client()
+        remote_client.remoteCredentials.last_update = datetime.now()
+        remote_client.manager.refresh_token_now.return_value = False
+
+        self.assertFalse(remote_client._refresh_remote_token(force=True))
+
+        self.assertTrue(remote_client.publish(MagicMock()))
+
+    def test_rejected_request_is_not_sent_again_with_the_rejected_token(self):
+        # GIVEN a recent token that the car's gateway rejects, and a refresh that fails
+        remote_client = get_remote_client()
+        remote_client.vehicles_list = []
+        remote_client.remoteCredentials.last_update = datetime.now()
+        remote_client.last_request = MagicMock()
+        remote_client.manager.refresh_token_now.return_value = False
+
+        # WHEN the request is answered with 400
+        remote_client._on_mqtt_message(None, None, MagicMock(
+            topic=MQTT_RESP_TOPIC, payload=b'{"return_code": "400", "vin": "myvin"}'))
+
+        # THEN it is dropped
+        remote_client.mqtt_client.publish.assert_not_called()
+        self.assertIsNone(remote_client.last_request)
 
     def test_missing_remote_token_is_not_retried_at_once(self):
         remote_client = get_remote_client(remote_refresh_token=None)

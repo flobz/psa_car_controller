@@ -1,5 +1,8 @@
 import json
 import logging
+import os
+import tempfile
+import threading
 from copy import copy
 from .car_status import CarStatus
 from ..repository.car_model import CarModelRepository
@@ -91,6 +94,8 @@ class Cars(list):
     def __init__(self, *args):
         list.__init__(self, *args)
         self.config_filename = "cars.json"
+        self.vehicles_history = {}
+        self.lock = threading.RLock()
 
     def get_car_by_vin(self, vin) -> Car:
         for car in self:
@@ -113,9 +118,20 @@ class Cars(list):
             car_with_same_vin.vehicle_id = car.vehicle_id
 
     @classmethod
-    def from_json(cls, data: list):
-        cars = list(map(Car.from_json, data))
-        return cls(cars)
+    def from_json(cls, data):
+        if isinstance(data, list):
+            active_data = data
+            history_data = {}
+        elif isinstance(data, dict):
+            active_data = data.get("vehicles")
+            history_data = data.get("history", {})
+        else:
+            raise TypeError("Invalid cars inventory")
+        if not isinstance(active_data, list) or not isinstance(history_data, dict):
+            raise TypeError("Invalid cars inventory")
+        cars = cls([Car.from_json(car) for car in active_data])
+        cars.vehicles_history = {vin: Car.from_json(car) for vin, car in history_data.items()}
+        return cars
 
     def __str__(self):
         return str(list(map(str, self)))
@@ -123,9 +139,30 @@ class Cars(list):
     def save_cars(self, name=None):
         if name is None:
             name = self.config_filename
-        config_str = json.dumps(self, default=lambda car: car.to_dict(), sort_keys=True, indent=4)
-        with open(name, "w", encoding="utf-8") as file:
-            file.write(config_str)
+        name = os.fspath(name)
+        with self.lock:
+            active = [car.to_dict() for car in self]
+            if self.vehicles_history:
+                payload = {
+                    "vehicles": active,
+                    "history": {vin: car.to_dict() for vin, car in self.vehicles_history.items()},
+                }
+            else:
+                # Keep the legacy list format until historical metadata exists.
+                payload = active
+            config_str = json.dumps(payload, sort_keys=True, indent=4)
+            directory = os.path.dirname(os.path.abspath(name))
+            fd, temporary_name = tempfile.mkstemp(prefix=".cars-", dir=directory)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as file:
+                    file.write(config_str)
+                os.replace(temporary_name, name)
+            except BaseException:
+                try:
+                    os.unlink(temporary_name)
+                except FileNotFoundError:
+                    pass
+                raise
 
     @staticmethod
     def load_cars(name=None):

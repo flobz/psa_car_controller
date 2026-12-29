@@ -151,6 +151,7 @@ class InitialSetup:
         return customers.pop()
 
     def connect(self, code, config_prefix=""):
+        self.psacc.config_file = config_prefix + "config.json"
         self.psacc.connect(code)
         if self.customer_id is None:
             self.customer_id = self._association_customer()
@@ -159,6 +160,8 @@ class InitialSetup:
         self.psacc.save_config(name=config_prefix + "config.json")
         res = self.psacc.get_vehicles()
 
+        if res is None:
+            raise ConnectionError("Vehicle discovery failed; check your account connection and try again.")
         if len(res) == 0:
             raise ValueError(
                 "No vehicle in your account is compatible with this API, you vehicle is probably too old...")
@@ -179,5 +182,5 @@ class InitialSetup:
             charge_controls[vehicle.vin] = chc
         charge_controls.save_config()
         app = PSACarController()
-        app.load_app()
-        app.start_remote_control()
+        if app.load_app() and app.is_good:
+            app.start_remote_control()

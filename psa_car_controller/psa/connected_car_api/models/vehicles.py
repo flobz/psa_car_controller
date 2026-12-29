@@ -31,21 +31,26 @@ class Vehicles(object):
                             and the value is json key in definition.
     """
     swagger_types = {
-        'embedded': 'VehiclesEmbedded'
+        'embedded': 'VehiclesEmbedded',
+        'links': 'TabLinks'
     }
 
     attribute_map = {
-        'embedded': '_embedded'
+        'embedded': '_embedded',
+        'links': '_links'
     }
 
-    def __init__(self, embedded=None):  # noqa: E501
+    def __init__(self, embedded=None, links=None):  # noqa: E501
         """Vehicles - a model defined in Swagger"""  # noqa: E501
 
         self._embedded = None
+        self._links = None
         self.discriminator = None
 
         if embedded is not None:
             self.embedded = embedded
+        if links is not None:
+            self.links = links
 
     @property
     def embedded(self):
@@ -67,6 +72,24 @@ class Vehicles(object):
         """
 
         self._embedded = embedded
+
+    @property
+    def links(self):
+        """Gets the pagination links of this Vehicles.  # noqa: E501
+
+        :return: The links of this Vehicles.  # noqa: E501
+        :rtype: TabLinks
+        """
+        return self._links
+
+    @links.setter
+    def links(self, links):
+        """Sets the pagination links of this Vehicles.  # noqa: E501
+
+        :param links: The links of this Vehicles.  # noqa: E501
+        :type: TabLinks
+        """
+        self._links = links
 
     def to_dict(self):
         """Returns the model properties as a dict"""

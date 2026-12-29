@@ -4,7 +4,10 @@ import unittest
 from unittest import mock
 from unittest.mock import MagicMock
 
-from psa_car_controller.psa.RemoteClient import MQTT_START_RETRY_MAX_DELAY, MQTT_START_RETRY_MIN_DELAY
+from requests import ReadTimeout
+
+from psa_car_controller.psa.RemoteClient import MQTT_START_RETRY_MAX_DELAY, MQTT_START_RETRY_MIN_DELAY, \
+    MQTT_START_RETRY_OTP_DELAY
 
 from tests.test_refresh_remote_token import get_remote_client
 
@@ -97,7 +100,11 @@ class TestMqttStartRetry(unittest.TestCase):
         retry_client = self.remote_client.mqtt_client
         user = threading.Thread(target=restart)
         user.start()
+        deadline = time.monotonic() + 5
         while self.remote_client._start_generation == generation:
+            if time.monotonic() > deadline:
+                release.set()
+                self.fail("stop() did not change the start generation")
             time.sleep(0.01)
         release.set()
         retry.join(5)
@@ -115,6 +122,41 @@ class TestMqttStartRetry(unittest.TestCase):
                 self.remote_client.mqtt_client.loop_start.assert_called_once()
                 self.remote_client._RemoteClient__keep_mqtt.assert_called_once()
                 self.timer.assert_not_called()
+
+    def run_retries_for_a_day(self):
+        now = 0
+        delays = []
+        self.remote_client.start()
+        while now < 24 * 3600:
+            delays.append(self.timer.call_args.args[0])
+            now += delays[-1]
+            self.fire_retry()
+        return delays
+
+    def test_outage_without_refresh_token_leaves_otp_codes_for_the_user(self):
+        self.remote_client.remoteCredentials.refresh_token = None
+        self.remote_client.manager.post.side_effect = ReadTimeout("PSA down")
+        self.remote_client.get_otp_code = MagicMock(return_value="code")
+        delays = self.run_retries_for_a_day()
+        self.assertEqual({MQTT_START_RETRY_OTP_DELAY}, set(delays))
+        self.assertLessEqual(self.remote_client.get_otp_code.call_count, 4)
+
+    def test_outage_with_a_refresh_token_uses_no_otp_code(self):
+        self.remote_client.manager.post.side_effect = ReadTimeout("PSA down")
+        self.remote_client.get_otp_code = MagicMock(return_value="code")
+        delays = self.run_retries_for_a_day()
+        self.assertEqual(MQTT_START_RETRY_MAX_DELAY, max(delays))
+        self.remote_client.get_otp_code.assert_not_called()
+
+    def test_failed_connect_after_an_otp_code_is_retried_soon(self):
+        # the OTP code gave a remote token, the next attempt does not need another code
+        self.remote_client.remoteCredentials.refresh_token = None
+        self.remote_client.manager.post.return_value.json.return_value = {"access_token": "a", "refresh_token": "r"}
+        self.remote_client.get_otp_code = MagicMock(return_value="code")
+        self.mqtt.return_value.connect.side_effect = TimeoutError("timed out")
+        self.assertFalse(self.remote_client.start())
+        self.remote_client.get_otp_code.assert_called_once()
+        self.assertEqual(MQTT_START_RETRY_MIN_DELAY, self.timer.call_args.args[0])
 
     def test_no_otp_config_schedules_nothing(self):
         self.remote_client.load_otp = MagicMock(return_value=False)

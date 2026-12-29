@@ -294,6 +294,8 @@ class RemoteClient:
                     logger.debug("refresh_remote_token: %s", data)
                     if "access_token" in data:
                         self.remoteCredentials.access_token = data["access_token"]
+                        # The refresh_token setter does this too, but the response often has no refresh token.
+                        self.remoteCredentials.last_update = datetime.now()
                         bad_remote_token = False
                         if "refresh_token" in data:
                             self.remoteCredentials.refresh_token = data["refresh_token"]

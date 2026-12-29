@@ -1,6 +1,7 @@
 import locale
 import logging
 import sys
+from os import path
 
 import dash_bootstrap_components as dbc
 from flask import Flask
@@ -18,6 +19,8 @@ if sys.version_info >= (3, 8):
     import importlib
 else:
     import importlib_metadata as importlib
+
+LOCAL_BOOTSTRAP_CSS = "00_bootstrap.min.css"
 
 # pylint: disable=invalid-name
 app = None
@@ -81,7 +84,13 @@ def config_flask(title, base_path, debug: bool, host, port, reloader=False,
     else:
         application = DispatcherMiddleware(Flask('dummy_app'), {base_path: app})
         requests_pathname_prefix = base_path + "/"
-    dash_app = Dash(external_stylesheets=[dbc.themes.BOOTSTRAP, dbc.icons.BOOTSTRAP],
+    # Strict Content-Security-Policy setups (e.g. behind a reverse proxy) block the CDN: when the
+    # stylesheets were bundled into assets/ (see docker build), Dash serves them from the app itself.
+    if path.isfile(path.join(path.dirname(__file__), "assets", LOCAL_BOOTSTRAP_CSS)):
+        external_stylesheets = []
+    else:
+        external_stylesheets = [dbc.themes.BOOTSTRAP, dbc.icons.BOOTSTRAP]
+    dash_app = Dash(external_stylesheets=external_stylesheets,
                     external_scripts=locale_url, title=title,
                     server=app, requests_pathname_prefix=requests_pathname_prefix,
                     suppress_callback_exceptions=True)

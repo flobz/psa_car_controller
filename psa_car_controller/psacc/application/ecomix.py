@@ -7,12 +7,13 @@ from typing import Union
 
 import requests
 import reverse_geocode
-from pytz import UTC
+from pytz import UTC, timezone
 from requests import RequestException
 
 CO2_SIGNAL_REQ_INTERVAL = 600
 CO2_SIGNAL_URL = "https://api.electricitymaps.com"
 TIMEOUT_IN_S = 10
+FRENCH_TIMEZONE = timezone("Europe/Paris")
 logger = logging.getLogger(__name__)
 
 
@@ -21,9 +22,10 @@ class Ecomix:
     co2_signal_key = None
 
     @staticmethod
-    def get_data_france(start, end) -> Union[float, None]:
-        start_str = start.strftime("%d/%m/%Y")
-        end_str = end.strftime("%d/%m/%Y")
+    def get_data_france(start: datetime, end: datetime) -> Union[float, None]:
+        # eco2mix gives 96 values a day, one for each quarter of an hour in French time
+        start_str = start.astimezone(FRENCH_TIMEZONE).strftime("%d/%m/%Y")
+        end_str = end.astimezone(FRENCH_TIMEZONE).strftime("%d/%m/%Y")
         try:
             res = requests.get(
                 f"https://eco2mix.rte-france.com/curves/eco2mixWeb?type=co2&&dateDeb={start_str}"
@@ -38,24 +40,21 @@ class Ecomix:
             logger.exception("get_data_france: ")
             return None
         etree = ElT.fromstring(res.text)
-        period_start = (start.hour + int(start.minute / 30)) * 4
-        period_end = (end.hour + int(end.minute / 30)) * 4
-
-        valeurs = etree.iter("valeur")
+        values = {(day.attrib["date"], int(valeur.attrib["periode"])): valeur.text
+                  for day in etree.iter("mixtr") for valeur in day.iter("valeur")}
         co2_per_kw = []
-        try:
-            valeur = next(valeurs)
-            while int(valeur.attrib["periode"]) != period_start:
-                valeur = next(valeurs)
-            while int(valeur.attrib["periode"]) != period_end:
-                co2_per_kw.append(int(valeur.text))
-                valeur = next(valeurs)
-        except StopIteration:
-            logger.exception("Can't get CO2 value between %s %s", start, end)
-            return None
+        # each quarter is converted on its own, because French time goes back one hour in autumn
+        quarter = start.replace(minute=start.minute // 15 * 15, second=0, microsecond=0)
+        while quarter < end:
+            french_time = quarter.astimezone(FRENCH_TIMEZONE)
+            period = (french_time.strftime("%Y-%m-%d"), french_time.hour * 4 + french_time.minute // 15)
+            if period in values:
+                co2_per_kw.append(int(values[period]))
+            quarter += timedelta(minutes=15)
         try:
             return mean(co2_per_kw)
         except StatisticsError:
+            logger.error("Can't get CO2 value between %s %s", start, end)
             return None
 
     @staticmethod

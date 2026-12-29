@@ -13,7 +13,7 @@ from psa_car_controller.psacc.application.connection_status import connection_st
 from psa_car_controller.psa.setup.app_decoder import InitialSetup
 from psa_car_controller.common.mylogger import LOG_FILE
 from psa_car_controller.web.app import dash_app
-from psa_car_controller.web.login_helpers import error_text
+from psa_car_controller.web.login_helpers import error_text, remote_start_error_text
 import dash_bootstrap_components as dbc
 from dash.dependencies import Output, Input, State
 
@@ -345,7 +345,10 @@ def finishOtp(n_clicks, code_pin, sms_code):  # pylint: disable=unused-argument
             otp_session = new_otp_session(sms_code.strip(), code_pin.strip(), app.myp.remote_client.otp)
             app.myp.remote_client.otp = otp_session
             app.myp.save_config()
-            app.start_remote_control()
+            if app.start_remote_control() is False:
+                remote = app.myp.remote_client
+                return dbc.Alert(remote_start_error_text(remote.last_remote_error, remote.last_remote_error_kind),
+                                 color="warning"), True
             home = dash_app.get_relative_path("/")
             alert = dbc.Alert(
                 ["Remote control configured! Redirecting to home in 5 seconds… ",

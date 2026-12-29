@@ -23,6 +23,7 @@ from psa_car_controller.psa.constants import realm_info, AUTHORIZE_SERVICE
 from .abrp import Abrp
 from psa_car_controller.psacc.repository.db import Database
 from psa_car_controller.common.mylogger import CustomLogger
+from psa_car_controller.common.utils import RateLimitException
 
 SCOPE = ['openid profile']
 CARS_FILE = "cars.json"
@@ -138,6 +139,10 @@ class PSAClient:
                     logger.error("get_vehicle_info: ApiException: %s", ex, exc_info_debug=True)
                     self.last_status_error = f"{type(ex).__name__}: {ex}"
                     self.last_status_error_at = datetime.now()
+                except RateLimitException as ex:  # from the token refresh done on a 401
+                    self.last_status_error = str(ex)
+                    self.last_status_error_at = datetime.now()
+                    raise
             car.status = res
         return res
 
@@ -149,6 +154,9 @@ class PSAClient:
             self.refresh_thread = threading.Timer(self.info_refresh_rate, self.__refresh_vehicle_info)
             self.refresh_thread.daemon = True
             self.refresh_thread.start()
+            if self._stopped:  # stop() ran since the check above and may have cancelled the previous timer only
+                self.refresh_thread.cancel()
+                return
             try:
                 logger.debug("refresh_vehicle_info")
                 for car in self.vehicles_list:

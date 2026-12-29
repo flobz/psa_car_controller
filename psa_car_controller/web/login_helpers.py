@@ -1,3 +1,4 @@
+from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
 from psa_car_controller.common.utils import RateLimitException
@@ -18,6 +19,16 @@ def error_text(error: Exception) -> str:
     if "invalid_grant" in text:
         return f"The server rejected the login session (invalid_grant): redo step 1. Server answer: {text}"
     return f"{type(error).__name__}: {text}" if text else type(error).__name__
+
+
+def remote_start_error_text(error: Optional[str], kind: Optional[str]) -> str:
+    """The OTP step succeeded but the remote control did not start: is there something to redo?"""
+    text = f"The SMS code and the PIN were accepted, but remote control could not start: {error or 'see the log'}. "
+    if kind in ("network", "rate_limit"):
+        return text + "This comes from the PSA servers or from too many attempts: no need to redo this step."
+    if kind == "account":
+        return text + "Check the account login (step 1)."
+    return text + "If it persists, redo this step with a new SMS."
 
 
 def extract_oauth_code(value: str) -> str:

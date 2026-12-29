@@ -15,7 +15,7 @@ def get_remote_client(remote_refresh_token="remote_refresh_token"):
     remote_client: RemoteClient = get_rc()
     remote_client.manager = MagicMock()
     remote_client.manager.refresh_token_now.return_value = True
-    res = MagicMock()
+    res = MagicMock(status_code=200)
     res.json.return_value = {"access_token": "access_token"}
     remote_client.manager.post.return_value = res
     remote_client.remoteCredentials = RemoteCredentials(remote_refresh_token)

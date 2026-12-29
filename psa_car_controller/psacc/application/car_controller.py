@@ -5,6 +5,7 @@ import socket
 import sys
 import threading
 from os import path
+from typing import Optional
 
 import psa_car_controller
 
@@ -54,24 +55,29 @@ class PSACarController(metaclass=Singleton):
         self.remote_control = not (self.args.remote_disable or self.offline)
         self.config = ConfigRepository.read_config()
 
-    def start_remote_control(self):
+    def start_remote_control(self) -> Optional[bool]:
+        """None: nothing to start (disabled or no OTP config), False: the start failed, True: started."""
+        started = None
         if self.args.remote_disable:
             logger.info("mqtt disabled")
         elif not self.args.web_conf or path.isfile(OTP_CONFIG_NAME):
             if self.myp.remote_client.mqtt_client is not None:
                 self.myp.remote_client.stop()
             try:
-                self.myp.remote_client.start()
+                started = self.myp.remote_client.start()
                 if self.args.charge_control:
                     self.chc = ChargeControls.load_config(self.myp, name=self.args.charge_control)
                     self.chc.init()
                     self.myp.start_refresh_thread()
             except (socket.timeout, ConnectionResetError):
+                started = False
                 logger.exception(
                     "Can't connect to mqtt broker your are not connected to internet or PSA MQTT server is "
                     "down !")
             except ConfigException as e:
+                started = False
                 logger.error("start_remote_control failed redo otp config: %s", e)
+        return started
 
     def load_app(self) -> bool:
         my_logger(handler_level=int(self.args.debug))
@@ -81,10 +87,11 @@ class PSACarController(metaclass=Singleton):
             self.config_name = self.args.config
         if path.isfile(self.config_name):
             previous_client = getattr(self, "myp", None)
+            # load first: if it raises, the current client must keep running
+            self.myp = PSAClient.load_config(name=self.config_name)
             if previous_client is not None:
                 logger.info("stopping the previous client")
                 previous_client.stop()
-            self.myp = PSAClient.load_config(name=self.config_name)
         elif self.args.web_conf:
             logger.error("No config file")
             self.is_good = False

@@ -85,7 +85,7 @@ def connection_status(app) -> dict:
                 "account": {"state": "unknown"}, "remote": {"state": "unknown"},
                 "vehicle_status": {}, "vehicles": []}
     account = _account(myp.manager)
-    remote = _remote(myp.remote_client, bool(app.args.remote_disable))
+    remote = _remote(myp.remote_client, not app.remote_control)
     vehicle_status = {"last_ok": _iso(myp.last_status_ok_at), "error": myp.last_status_error,
                       "error_at": _iso(myp.last_status_error_at)}
 

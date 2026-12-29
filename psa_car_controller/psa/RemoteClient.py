@@ -53,6 +53,15 @@ class RemoteException(Exception):
     pass
 
 
+class RemoteServerError(RemoteException):
+    """The PSA token service failed: an outage, not a problem with the OTP configuration."""
+
+
+def raise_on_server_error(res, data: dict):
+    if data.get("error") in ("server_error", "temporarily_unavailable") or res.status_code >= 500:
+        raise RemoteServerError(f"HTTP {res.status_code} {data}")
+
+
 class RemoteClient:
 
     def __init__(self, account_info: AccountInformation, vehicles_list: Cars, manager: OpenIdCredentialManager,
@@ -73,6 +82,7 @@ class RemoteClient:
         self.otp = None
         self._lock = threading.Lock()
         self.update_thread: threading.Timer = None
+        self._keepalive_generation = 0  # changed by stop(), so that a keepalive still running doesn't rearm
         self.remote_token_last_update: Optional[datetime] = None
         self.mqtt_refusals = 0
         self.mqtt_rebuilt_at: Optional[float] = None
@@ -221,11 +231,13 @@ class RemoteClient:
                 self.mqtt_client.connect(MQTT_SERVER, 8885, 60)
                 self.mqtt_client.loop_start()
                 self.__keep_mqtt()
-                return self.mqtt_client.is_connected()
+                # not is_connected(): the broker has not answered yet, it is still False here
+                return True
         logger.error("Can't configure MQTT Client")
         return False
 
     def stop(self):
+        self._keepalive_generation += 1
         if self.mqtt_client:
             logger.info("stop mqtt...")
             self.mqtt_client.on_disconnect = None
@@ -234,13 +246,19 @@ class RemoteClient:
             self.update_thread.cancel()
             self.update_thread.join(timeout=TIMEOUT_IN_S)
 
-    def __keep_mqtt(self):  # avoid token expiration
+    def __keep_mqtt(self, generation=None):  # avoid token expiration
+        if generation is None:
+            generation = self._keepalive_generation
+        if generation != self._keepalive_generation:
+            return
         if len(self.vehicles_list) > 0:
             try:
                 self.wakeup(self.vehicles_list[0].vin)
             except Exception:
                 logger.exception("__keep_mqtt")
-        self.update_thread = threading.Timer(KEEPALIVE_PERIOD, self.__keep_mqtt)
+        if generation != self._keepalive_generation:  # stopped during the wakeup
+            return
+        self.update_thread = threading.Timer(KEEPALIVE_PERIOD, self.__keep_mqtt, (generation,))
         self.update_thread.daemon = True
         self.update_thread.start()
 
@@ -304,6 +322,7 @@ class RemoteClient:
                         if "refresh_token" in data:
                             self.remoteCredentials.refresh_token = data["refresh_token"]
                     else:
+                        raise_on_server_error(res, data)  # don't use up an OTP code during an outage
                         logger.error("can't refresh_remote_token: %s\n Create a new one", data)
                         bad_remote_token = True
                 if bad_remote_token:
@@ -318,8 +337,8 @@ class RemoteClient:
                 logger.error("Can't refresh remote token please wait... %s", e)
                 self._set_remote_error(str(e), "rate_limit")
                 return False
-            except RequestException as e:
-                logger.exception("Can't refresh remote token, PSA server unreachable or too slow")
+            except (RequestException, RemoteServerError) as e:
+                logger.exception("Can't refresh remote token, PSA server failing, unreachable or too slow")
                 self._set_remote_error(f"{type(e).__name__}: {e}", "network")
                 return False
             except (KeyError, AttributeError, RemoteException, ConfigException) as e:
@@ -369,6 +388,7 @@ class RemoteClient:
             self.remoteCredentials.access_token = data["access_token"]
             self.remoteCredentials.refresh_token = data["refresh_token"]
         except KeyError as e:
+            raise_on_server_error(res, data)
             raise RemoteException("get_remote_access_token: bad response" + str(data)) from e
         return res
 

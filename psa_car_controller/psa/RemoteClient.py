@@ -53,6 +53,16 @@ class RemoteException(Exception):
     pass
 
 
+class RemoteServerError(RemoteException):
+    """The PSA token service failed: an outage, not a problem with the OTP configuration."""
+
+
+def raise_on_server_error(res, data):
+    error = data.get("error") if isinstance(data, dict) else None
+    if res.status_code >= 500 or error in ("server_error", "temporarily_unavailable"):
+        raise RemoteServerError(f"HTTP {res.status_code} {data}")
+
+
 class RemoteClient:
 
     def __init__(self, account_info: AccountInformation, vehicles_list: Cars, manager: OpenIdCredentialManager,
@@ -73,9 +83,14 @@ class RemoteClient:
         self.otp = None
         self._lock = threading.Lock()
         self.update_thread: threading.Timer = None
+        self._retired = False
+        self._keepalive_generation = 0  # changed by stop(), so that a keepalive still running doesn't rearm
         self.remote_token_last_update: Optional[datetime] = None
         self.mqtt_refusals = 0
         self.mqtt_rebuilt_at: Optional[float] = None
+        self.last_remote_error: Optional[str] = None
+        self.last_remote_error_at: Optional[datetime] = None
+        self.last_remote_error_kind: Optional[str] = None
 
     def __on_mqtt_connect(self, client, userdata, flags, result_code):  # pylint: disable=unused-argument
         # paho calls this for a refused sign-in too, followed by _on_mqtt_disconnect with the same code.
@@ -84,6 +99,10 @@ class RemoteClient:
             return
         logger.info("Connected with result code %s", result_code)
         self.mqtt_refusals = 0
+        if self.last_remote_error_kind == "mqtt":
+            self.last_remote_error = None
+            self.last_remote_error_at = None
+            self.last_remote_error_kind = None
         topics = [MQTT_RESP_TOPIC + self.account_info.get_mqtt_customer_id() + "/#"]
         for car in self.vehicles_list:
             topics.append(MQTT_EVENT_TOPIC + car.vin)
@@ -203,6 +222,8 @@ class RemoteClient:
                 logger.exception("on_mqtt_message:")
 
     def start(self):
+        if self._retired:
+            return False
         if self.load_otp():
             self.mqtt_client = mqtt.Client(clean_session=True, protocol=mqtt.MQTTv311)
             if environ.get("MQTT_LOG", "0") == "1":
@@ -215,14 +236,30 @@ class RemoteClient:
                 self.mqtt_client.on_connect = self.__on_mqtt_connect
                 self.mqtt_client.on_message = self._on_mqtt_message
                 self.mqtt_client.on_disconnect = self._on_mqtt_disconnect
-                self.mqtt_client.connect(MQTT_SERVER, 8885, 60)
+                if self._retired:
+                    return False
+                try:
+                    self.mqtt_client.connect(MQTT_SERVER, 8885, 60)
+                except OSError as e:
+                    self._set_remote_error(f"MQTT connection: {type(e).__name__}: {e}", "mqtt")
+                    raise
                 self.mqtt_client.loop_start()
                 self.__keep_mqtt()
-                return self.mqtt_client.is_connected()
+                if self._retired:  # retire() ran during the start and may have stopped nothing yet
+                    self.stop()
+                    return False
+                # not is_connected(): the broker has not answered yet, it is still False here
+                return True
         logger.error("Can't configure MQTT Client")
         return False
 
+    def retire(self):
+        """Stop for good, when another client replaces this one: a rebuild still running can't start it again."""
+        self._retired = True
+        self.stop()
+
     def stop(self):
+        self._keepalive_generation += 1
         if self.mqtt_client:
             logger.info("stop mqtt...")
             self.mqtt_client.on_disconnect = None
@@ -231,13 +268,19 @@ class RemoteClient:
             self.update_thread.cancel()
             self.update_thread.join(timeout=TIMEOUT_IN_S)
 
-    def __keep_mqtt(self):  # avoid token expiration
+    def __keep_mqtt(self, generation=None):  # avoid token expiration
+        if generation is None:
+            generation = self._keepalive_generation
+        if generation != self._keepalive_generation:
+            return
         if len(self.vehicles_list) > 0:
             try:
                 self.wakeup(self.vehicles_list[0].vin)
             except Exception:
                 logger.exception("__keep_mqtt")
-        self.update_thread = threading.Timer(KEEPALIVE_PERIOD, self.__keep_mqtt)
+        if generation != self._keepalive_generation:  # stopped during the wakeup
+            return
+        self.update_thread = threading.Timer(KEEPALIVE_PERIOD, self.__keep_mqtt, (generation,))
         self.update_thread.daemon = True
         self.update_thread.start()
 
@@ -282,6 +325,7 @@ class RemoteClient:
             try:
                 if not self.manager.refresh_token_now():
                     logger.error("Can't refresh remote token: access token refresh failed")
+                    self._set_remote_error("account token refresh failed", "account")
                     return False
                 if bad_remote_token:
                     logger.warning("remote_refresh_token isn't defined")
@@ -292,6 +336,7 @@ class RemoteClient:
                                             headers=self.headers, timeout=TIMEOUT_IN_S)
                     data = res.json()
                     logger.debug("refresh_remote_token: %s", data)
+                    raise_on_server_error(res, data)  # don't use up an OTP code during an outage
                     if "access_token" in data:
                         self.remoteCredentials.access_token = data["access_token"]
                         # The refresh_token setter does this too, but the response often has no refresh token.
@@ -306,13 +351,29 @@ class RemoteClient:
                     otp_code = self.get_otp_code()
                     self._get_remote_access_token(otp_code)
                 self.remote_token_last_update = datetime.now()
+                self.last_remote_error = None
+                self.last_remote_error_at = None
+                self.last_remote_error_kind = None
                 return True
             except RateLimitException as e:
                 logger.error("Can't refresh remote token please wait... %s", e)
+                self._set_remote_error(str(e), "rate_limit")
                 return False
-            except (RequestException, KeyError, AttributeError, RemoteException, ConfigException):
+            except (RequestException, RemoteServerError) as e:
+                logger.exception("Can't refresh remote token, PSA server failing, unreachable or too slow")
+                self._set_remote_error(f"{type(e).__name__}: {e}", "network")
+                return False
+            except (KeyError, AttributeError, RemoteException, ConfigException) as e:
                 logger.exception("Can't refresh remote token, please redo otp procedure")
+                self._set_remote_error(f"{type(e).__name__}: {e}", "otp")
                 return False
+
+    def _set_remote_error(self, error: str, kind: str):
+        """kind: "otp" (redo the SMS + PIN step), "account" (account session), "network" (PSA token service),
+        "mqtt" (connection to the broker), "rate_limit"."""
+        self.last_remote_error = error
+        self.last_remote_error_at = datetime.now()
+        self.last_remote_error_kind = kind
 
     def get_sms_otp_code(self):
         res = self.manager.post(
@@ -346,10 +407,11 @@ class RemoteClient:
                                 json={"grant_type": "password", "password": password},
                                 headers=self.headers, timeout=TIMEOUT_IN_S)
         data = res.json()
+        raise_on_server_error(res, data)
         try:
             self.remoteCredentials.access_token = data["access_token"]
             self.remoteCredentials.refresh_token = data["refresh_token"]
-        except KeyError as e:
+        except (KeyError, TypeError) as e:
             raise RemoteException("get_remote_access_token: bad response" + str(data)) from e
         return res
 

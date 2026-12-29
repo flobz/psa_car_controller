@@ -4,6 +4,7 @@ from dash import callback_context, html, dcc
 from dash.exceptions import PreventUpdate
 
 from psa_car_controller.web.app import dash_app
+from psa_car_controller.web.login_helpers import error_text, extract_oauth_code
 import dash_bootstrap_components as dbc
 from dash.dependencies import Output, Input, State
 
@@ -32,7 +33,7 @@ def get_oauth_config_layout(redirect_url):
                     dbc.Label("Code", html_for="psa-oauth-code"),
                     dbc.Input(type="text", id="psa-oauth-code", placeholder="Enter login code"),
                     dbc.FormText(
-                        "PSA code from step above",
+                        "PSA code from step above, or the whole xxxx://oauth2redirect...?code=... URL",
                         color="secondary",
                     )]),
                 dbc.Row(dbc.Button("Submit", color="primary", id="finish-oauth")),
@@ -52,11 +53,13 @@ def get_oauth_config_layout(redirect_url):
 def finish_oauth(n_clicks, code):  # pylint: disable=unused-argument
     ctx = callback_context
     if ctx.triggered:
+        if config_views.INITIAL_SETUP is None:
+            return dbc.Alert("Start from step 1 (account login): the login session was lost.", color="danger")
         try:
-            config_views.INITIAL_SETUP.connect(code)
-            return dbc.Alert(["PSA login finish !", html.A(" Go to otp config",
+            config_views.INITIAL_SETUP.connect(extract_oauth_code(code))
+            return dbc.Alert(["PSA login finished! ", html.A("Go to step 2 (remote control)",
                              href=dash_app.config.requests_pathname_prefix + "config_otp")], color="success")
-        except Exception as e:
+        except Exception as e:  # pylint: disable=broad-except
             logger.exception("finish_oauth:")
-            return dbc.Alert(str(e), color="danger")
+            return dbc.Alert(error_text(e), color="danger")
     raise PreventUpdate()

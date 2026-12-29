@@ -3,6 +3,7 @@ import hashlib
 import secrets
 import base64
 import time
+from datetime import datetime
 from typing import Tuple
 
 from http import HTTPStatus
@@ -41,6 +42,12 @@ class OpenIdCredentialManager(CredentialManager):
         self.refresh_callbacks = []
         self.code_verifier = None
         self.redirect_uri = None
+        self.last_refresh_ok_at: Optional[datetime] = None
+        self.last_refresh_error: Optional[str] = None
+        self.last_refresh_error_at: Optional[datetime] = None
+        # set when the server rejects the refresh token, cleared only by a successful authentication:
+        # a later network error must not hide that a new login is needed
+        self.refresh_token_rejected = False
 
     def _grant_password_request_realm(self, login: str, password: str, realm: str) -> dict:
         return {"grant_type": 'password', "username": login, "scope": ' '.join(self.service_information.scopes),
@@ -57,6 +64,7 @@ class OpenIdCredentialManager(CredentialManager):
         self._token_request({"grant_type": 'authorization_code', "code": code,
                              "redirect_uri": self.redirect_uri, "code_verifier": self.code_verifier},
                             False)
+        self._set_refresh_status(None)
 
     @staticmethod
     def _is_token_expired(response: Response) -> bool:
@@ -100,6 +108,38 @@ class OpenIdCredentialManager(CredentialManager):
                 else:
                     logger.error("Can't refresh token: %s", e)
         return False
+
+    def _refresh_token(self):
+        # Also called directly by CredentialManager._bearer_request() on a 401, not only by
+        # refresh_token_now(): record the result here so that both paths update the status.
+        try:
+            super()._refresh_token()
+        except OAuthError as e:
+            rejected = e.error == "invalid_grant"
+            self._set_refresh_status(str(e), rejected=rejected)
+            raise
+        except RequestException as e:
+            self._set_refresh_status(str(e))
+            raise
+        self._set_refresh_status(None)
+
+    def _set_refresh_status(self, error: Optional[str], rejected: bool = False):
+        now = datetime.now()
+        if error is None:
+            self.last_refresh_ok_at = now
+            self.last_refresh_error = None
+            self.last_refresh_error_at = None
+            self.refresh_token_rejected = False
+        else:
+            self.last_refresh_error = error
+            self.last_refresh_error_at = now
+            if rejected:
+                self.refresh_token_rejected = True
+
+    @property
+    def login_required(self) -> bool:
+        """True once the server rejected the refresh token, until a new login or a successful refresh."""
+        return self.refresh_token_rejected
 
     def request(self, method, url, **kwargs):  # pylint: disable=W0221
         if "timeout" not in kwargs:

@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from json import JSONEncoder
 from hashlib import md5
 from sqlite3.dbapi2 import IntegrityError
+from typing import Optional
 
 from oauth2_client.credentials_manager import ServiceInformation
 from urllib3.exceptions import HTTPError
@@ -22,6 +23,7 @@ from psa_car_controller.psa.constants import realm_info, AUTHORIZE_SERVICE
 from .abrp import Abrp
 from psa_car_controller.psacc.repository.db import Database
 from psa_car_controller.common.mylogger import CustomLogger
+from psa_car_controller.common.utils import RateLimitException
 
 SCOPE = ['openid profile']
 CARS_FILE = "cars.json"
@@ -78,6 +80,10 @@ class PSAClient:
         self.config_file = DEFAULT_CONFIG_FILENAME
         Ecomix.co2_signal_key = co2_signal_api
         self.refresh_thread: threading.Timer = None
+        self._stopped = False
+        self.last_status_ok_at: Optional[datetime] = None
+        self.last_status_error: Optional[str] = None
+        self.last_status_error_at: Optional[datetime] = None
         # a refresh replaces the refresh token: write it to disk right away. Left to the periodic save,
         # a restart in between reloads the previous one, which the server then rejects (invalid_grant).
         self.manager.refresh_callbacks.append(self.save_config)
@@ -120,23 +126,37 @@ class PSAClient:
                         self.remote_client.apply_lock_state(car)
                         if self._record_enabled:
                             self.record_info(car)
+                        self.last_status_ok_at = datetime.now()
+                        self.last_status_error = None
+                        self.last_status_error_at = None
                         return res
                 except HTTPError as ex:
                     logger.warning("get_vehicle_info: the PSA API did not answer: %s", describe_http_error(ex),
                                    exc_info_debug=True)
+                    self.last_status_error = f"the PSA API did not answer: {describe_http_error(ex)}"
+                    self.last_status_error_at = datetime.now()
                 except ApiException as ex:
                     logger.error("get_vehicle_info: ApiException: %s", ex, exc_info_debug=True)
+                    self.last_status_error = f"{type(ex).__name__}: {ex}"
+                    self.last_status_error_at = datetime.now()
+                except RateLimitException as ex:  # from the token refresh done on a 401
+                    self.last_status_error = str(ex)
+                    self.last_status_error_at = datetime.now()
+                    raise
             car.status = res
         return res
 
     def __refresh_vehicle_info(self):
-        if self.info_refresh_rate is not None:
+        if self.info_refresh_rate is not None and not self._stopped:
             if self.refresh_thread and self.refresh_thread.is_alive():
                 logger.debug("refresh_vehicle_info: precedent task still alive")
                 self.refresh_thread.cancel()
             self.refresh_thread = threading.Timer(self.info_refresh_rate, self.__refresh_vehicle_info)
             self.refresh_thread.daemon = True
             self.refresh_thread.start()
+            if self._stopped:  # stop() ran since the check above and may have cancelled the previous timer only
+                self.refresh_thread.cancel()
+                return
             try:
                 logger.debug("refresh_vehicle_info")
                 for car in self.vehicles_list:
@@ -149,6 +169,19 @@ class PSAClient:
     def start_refresh_thread(self):
         if self.refresh_thread is None:
             self.__refresh_vehicle_info()
+
+    def stop(self):
+        """Stop the background work of a client that is being replaced (e.g. after a new login).
+
+        Otherwise its threads keep retrying with a refresh token the server already rejected.
+        """
+        self._stopped = True
+        if self.refresh_thread:
+            self.refresh_thread.cancel()
+        try:
+            self.remote_client.retire()
+        except Exception:  # pylint: disable=broad-except
+            logger.exception("stop remote client:")
 
     def get_vehicles(self):
         try:

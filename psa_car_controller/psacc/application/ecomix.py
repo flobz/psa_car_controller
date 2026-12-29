@@ -7,12 +7,13 @@ from typing import Union
 
 import requests
 import reverse_geocode
-from pytz import UTC
+from pytz import UTC, timezone
 from requests import RequestException
 
 CO2_SIGNAL_REQ_INTERVAL = 600
 CO2_SIGNAL_URL = "https://api.electricitymaps.com"
 TIMEOUT_IN_S = 10
+FRENCH_TIMEZONE = timezone("Europe/Paris")
 logger = logging.getLogger(__name__)
 
 
@@ -21,7 +22,10 @@ class Ecomix:
     co2_signal_key = None
 
     @staticmethod
-    def get_data_france(start, end) -> Union[float, None]:
+    def get_data_france(start: datetime, end: datetime) -> Union[float, None]:
+        # eco2mix gives 96 values a day, one for each quarter of an hour in French time
+        start = start.astimezone(FRENCH_TIMEZONE)
+        end = end.astimezone(FRENCH_TIMEZONE)
         start_str = start.strftime("%d/%m/%Y")
         end_str = end.strftime("%d/%m/%Y")
         try:
@@ -38,24 +42,17 @@ class Ecomix:
             logger.exception("get_data_france: ")
             return None
         etree = ElT.fromstring(res.text)
-        period_start = (start.hour + int(start.minute / 30)) * 4
-        period_end = (end.hour + int(end.minute / 30)) * 4
-
-        valeurs = etree.iter("valeur")
+        period_start = (start.strftime("%Y-%m-%d"), start.hour * 4 + start.minute // 15)
+        period_end = (end.strftime("%Y-%m-%d"), end.hour * 4 + end.minute // 15)
         co2_per_kw = []
-        try:
-            valeur = next(valeurs)
-            while int(valeur.attrib["periode"]) != period_start:
-                valeur = next(valeurs)
-            while int(valeur.attrib["periode"]) != period_end:
-                co2_per_kw.append(int(valeur.text))
-                valeur = next(valeurs)
-        except StopIteration:
-            logger.exception("Can't get CO2 value between %s %s", start, end)
-            return None
+        for day in etree.iter("mixtr"):
+            for valeur in day.iter("valeur"):
+                if period_start <= (day.attrib["date"], int(valeur.attrib["periode"])) <= period_end:
+                    co2_per_kw.append(int(valeur.text))
         try:
             return mean(co2_per_kw)
         except StatisticsError:
+            logger.error("Can't get CO2 value between %s %s", start, end)
             return None
 
     @staticmethod

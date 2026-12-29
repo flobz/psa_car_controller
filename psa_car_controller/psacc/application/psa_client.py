@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from json import JSONEncoder
 from hashlib import md5
 from sqlite3.dbapi2 import IntegrityError
+from typing import Optional
 
 from oauth2_client.credentials_manager import ServiceInformation
 from urllib3.exceptions import HTTPError
@@ -79,6 +80,9 @@ class PSAClient:
         Ecomix.co2_signal_key = co2_signal_api
         self.refresh_thread: threading.Timer = None
         self._stopped = False
+        self.last_status_ok_at: Optional[datetime] = None
+        self.last_status_error: Optional[str] = None
+        self.last_status_error_at: Optional[datetime] = None
         # a refresh replaces the refresh token: write it to disk right away. Left to the periodic save,
         # a restart in between reloads the previous one, which the server then rejects (invalid_grant).
         self.manager.refresh_callbacks.append(self.save_config)
@@ -121,12 +125,19 @@ class PSAClient:
                         self.remote_client.apply_lock_state(car)
                         if self._record_enabled:
                             self.record_info(car)
+                        self.last_status_ok_at = datetime.now()
+                        self.last_status_error = None
+                        self.last_status_error_at = None
                         return res
                 except HTTPError as ex:
                     logger.warning("get_vehicle_info: the PSA API did not answer: %s", describe_http_error(ex),
                                    exc_info_debug=True)
+                    self.last_status_error = f"the PSA API did not answer: {describe_http_error(ex)}"
+                    self.last_status_error_at = datetime.now()
                 except ApiException as ex:
                     logger.error("get_vehicle_info: ApiException: %s", ex, exc_info_debug=True)
+                    self.last_status_error = f"{type(ex).__name__}: {ex}"
+                    self.last_status_error_at = datetime.now()
             car.status = res
         return res
 

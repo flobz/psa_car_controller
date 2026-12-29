@@ -70,3 +70,12 @@ These links will work only if PSACC is on your computer, if it isn't please repl
 17. Get the vehicle trips:
    
    http://localhost:5000/vehicles/trips
+
+18. Get the state of the connections to the PSA servers (does not call the PSA API, cheap to poll):
+
+    http://localhost:5000/connection_status
+
+    `state` is one of `ok`, `login_required` (redo the account login in the config page),
+    `otp_required` (redo the SMS + PIN step), `psa_unreachable` (PSA servers down or slow: nothing to do)
+    or `not_configured`. `action_required` is `login`, `otp` or `null`. The `account`, `remote` and
+    `vehicle_status` objects give the last success and the last error of each part.

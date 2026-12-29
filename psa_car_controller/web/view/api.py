@@ -5,6 +5,7 @@ from pydantic import BaseModel
 
 from psa_car_controller.common.utils import RateLimitException
 from psa_car_controller.psacc.application.car_controller import PSACarController
+from psa_car_controller.psacc.application.connection_status import connection_status
 from psa_car_controller.psacc.repository.db import Database
 from psa_car_controller.web.app import app
 
@@ -39,6 +40,12 @@ def get_vehicules():
         mimetype='application/json'
     )
     return response
+
+
+@app.route('/connection_status')
+def get_connection_status():
+    """Cheap (no call to the PSA servers): what works, and whether the user must redo the login or the OTP."""
+    return json_response(json.dumps(connection_status(APP)))
 
 
 @app.route('/get_vehicleinfo/<string:vin>')

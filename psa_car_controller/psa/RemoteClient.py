@@ -76,6 +76,9 @@ class RemoteClient:
         self.remote_token_last_update: Optional[datetime] = None
         self.mqtt_refusals = 0
         self.mqtt_rebuilt_at: Optional[float] = None
+        self.last_remote_error: Optional[str] = None
+        self.last_remote_error_at: Optional[datetime] = None
+        self.last_remote_error_kind: Optional[str] = None
 
     def __on_mqtt_connect(self, client, userdata, flags, result_code):  # pylint: disable=unused-argument
         # paho calls this for a refused sign-in too, followed by _on_mqtt_disconnect with the same code.
@@ -282,6 +285,7 @@ class RemoteClient:
             try:
                 if not self.manager.refresh_token_now():
                     logger.error("Can't refresh remote token: access token refresh failed")
+                    self._set_remote_error("account token refresh failed", "account")
                     return False
                 if bad_remote_token:
                     logger.warning("remote_refresh_token isn't defined")
@@ -306,13 +310,28 @@ class RemoteClient:
                     otp_code = self.get_otp_code()
                     self._get_remote_access_token(otp_code)
                 self.remote_token_last_update = datetime.now()
+                self.last_remote_error = None
+                self.last_remote_error_at = None
+                self.last_remote_error_kind = None
                 return True
             except RateLimitException as e:
                 logger.error("Can't refresh remote token please wait... %s", e)
+                self._set_remote_error(str(e), "rate_limit")
                 return False
-            except (RequestException, KeyError, AttributeError, RemoteException, ConfigException):
+            except RequestException as e:
+                logger.exception("Can't refresh remote token, PSA server unreachable or too slow")
+                self._set_remote_error(f"{type(e).__name__}: {e}", "network")
+                return False
+            except (KeyError, AttributeError, RemoteException, ConfigException) as e:
                 logger.exception("Can't refresh remote token, please redo otp procedure")
+                self._set_remote_error(f"{type(e).__name__}: {e}", "otp")
                 return False
+
+    def _set_remote_error(self, error: str, kind: str):
+        """kind: "otp" (redo the SMS + PIN step), "account" (account session), "network", "rate_limit"."""
+        self.last_remote_error = error
+        self.last_remote_error_at = datetime.now()
+        self.last_remote_error_kind = kind
 
     def get_sms_otp_code(self):
         res = self.manager.post(

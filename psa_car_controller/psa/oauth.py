@@ -3,6 +3,7 @@ import hashlib
 import secrets
 import base64
 import time
+from datetime import datetime
 from typing import Tuple
 
 from http import HTTPStatus
@@ -41,6 +42,9 @@ class OpenIdCredentialManager(CredentialManager):
         self.refresh_callbacks = []
         self.code_verifier = None
         self.redirect_uri = None
+        self.last_refresh_ok_at: Optional[datetime] = None
+        self.last_refresh_error: Optional[str] = None
+        self.last_refresh_error_at: Optional[datetime] = None
 
     def _grant_password_request_realm(self, login: str, password: str, realm: str) -> dict:
         return {"grant_type": 'password', "username": login, "scope": ' '.join(self.service_information.scopes),
@@ -57,6 +61,7 @@ class OpenIdCredentialManager(CredentialManager):
         self._token_request({"grant_type": 'authorization_code', "code": code,
                              "redirect_uri": self.redirect_uri, "code_verifier": self.code_verifier},
                             False)
+        self._set_refresh_status(None)
 
     @staticmethod
     def _is_token_expired(response: Response) -> bool:
@@ -85,11 +90,13 @@ class OpenIdCredentialManager(CredentialManager):
             try:
                 self._refresh_token()
                 logger.info("access token refreshed")
+                self._set_refresh_status(None)
                 for refresh_callback in self.refresh_callbacks:
                     refresh_callback()
                 return True
             except OAuthError as e:
                 logger.error("Can't refresh token: %s", e)
+                self._set_refresh_status(str(e))
                 break
             except RequestException as e:
                 if attempt < max_attempts:
@@ -99,7 +106,23 @@ class OpenIdCredentialManager(CredentialManager):
                     time.sleep(delay)
                 else:
                     logger.error("Can't refresh token: %s", e)
+                    self._set_refresh_status(str(e))
         return False
+
+    def _set_refresh_status(self, error: Optional[str]):
+        now = datetime.now()
+        if error is None:
+            self.last_refresh_ok_at = now
+            self.last_refresh_error = None
+            self.last_refresh_error_at = None
+        else:
+            self.last_refresh_error = error
+            self.last_refresh_error_at = now
+
+    @property
+    def login_required(self) -> bool:
+        """True once the server rejected the refresh token: only a new login can fix it."""
+        return self.last_refresh_error is not None and "invalid_grant" in self.last_refresh_error
 
     def request(self, method, url, **kwargs):  # pylint: disable=W0221
         if "timeout" not in kwargs:

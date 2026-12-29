@@ -47,6 +47,10 @@ KEEPALIVE_PERIOD = 3600 * 8
 MQTT_REFUSED_CODES = (4, 5)
 # A rebuild runs start(), which also wakes the car (__keep_mqtt), so at most one per 30 minutes.
 MQTT_REBUILD_DELAY = 1800
+# When start() fails (PSA servers down or too slow), nothing else retries it: retry after 10 min, doubling
+# up to 2 h. A retry can ask for a new OTP code (6 per day), hence the backoff.
+MQTT_START_RETRY_MIN_DELAY = 600
+MQTT_START_RETRY_MAX_DELAY = 7200
 
 
 class RemoteException(Exception):
@@ -76,6 +80,9 @@ class RemoteClient:
         self.remote_token_last_update: Optional[datetime] = None
         self.mqtt_refusals = 0
         self.mqtt_rebuilt_at: Optional[float] = None
+        self.start_retry_timer: Optional[threading.Timer] = None
+        self.start_retry_delay = MQTT_START_RETRY_MIN_DELAY
+        self._start_retry_enabled = False
 
     def __on_mqtt_connect(self, client, userdata, flags, result_code):  # pylint: disable=unused-argument
         # paho calls this for a refused sign-in too, followed by _on_mqtt_disconnect with the same code.
@@ -203,6 +210,7 @@ class RemoteClient:
                 logger.exception("on_mqtt_message:")
 
     def start(self):
+        self._start_retry_enabled = True
         if self.load_otp():
             self.mqtt_client = mqtt.Client(clean_session=True, protocol=mqtt.MQTTv311)
             if environ.get("MQTT_LOG", "0") == "1":
@@ -215,14 +223,43 @@ class RemoteClient:
                 self.mqtt_client.on_connect = self.__on_mqtt_connect
                 self.mqtt_client.on_message = self._on_mqtt_message
                 self.mqtt_client.on_disconnect = self._on_mqtt_disconnect
-                self.mqtt_client.connect(MQTT_SERVER, 8885, 60)
+                try:
+                    self.mqtt_client.connect(MQTT_SERVER, 8885, 60)
+                except OSError:
+                    logger.exception("Can't connect to the PSA MQTT server")
+                    self._schedule_start_retry()
+                    return False
                 self.mqtt_client.loop_start()
                 self.__keep_mqtt()
+                self.start_retry_delay = MQTT_START_RETRY_MIN_DELAY
                 return self.mqtt_client.is_connected()
+            self._schedule_start_retry()
         logger.error("Can't configure MQTT Client")
         return False
 
+    def _schedule_start_retry(self):
+        if not self._start_retry_enabled:
+            return
+        if self.start_retry_timer is not None:
+            self.start_retry_timer.cancel()
+        logger.info("retrying the MQTT client start in %d min", self.start_retry_delay // 60)
+        self.start_retry_timer = threading.Timer(self.start_retry_delay, self._retry_start)
+        self.start_retry_timer.daemon = True
+        self.start_retry_timer.start()
+        self.start_retry_delay = min(self.start_retry_delay * 2, MQTT_START_RETRY_MAX_DELAY)
+
+    def _retry_start(self):
+        try:
+            self.start()
+        except Exception:  # pylint: disable=broad-except
+            logger.exception("Can't start the MQTT client")
+            self._schedule_start_retry()
+
     def stop(self):
+        self._start_retry_enabled = False
+        if self.start_retry_timer is not None:
+            self.start_retry_timer.cancel()
+            self.start_retry_timer = None
         if self.mqtt_client:
             logger.info("stop mqtt...")
             self.mqtt_client.on_disconnect = None

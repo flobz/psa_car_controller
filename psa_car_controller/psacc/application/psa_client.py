@@ -78,6 +78,7 @@ class PSAClient:
         self.config_file = DEFAULT_CONFIG_FILENAME
         Ecomix.co2_signal_key = co2_signal_api
         self.refresh_thread: threading.Timer = None
+        self._stopped = False
         # a refresh replaces the refresh token: write it to disk right away. Left to the periodic save,
         # a restart in between reloads the previous one, which the server then rejects (invalid_grant).
         self.manager.refresh_callbacks.append(self.save_config)
@@ -130,7 +131,7 @@ class PSAClient:
         return res
 
     def __refresh_vehicle_info(self):
-        if self.info_refresh_rate is not None:
+        if self.info_refresh_rate is not None and not self._stopped:
             if self.refresh_thread and self.refresh_thread.is_alive():
                 logger.debug("refresh_vehicle_info: precedent task still alive")
                 self.refresh_thread.cancel()
@@ -149,6 +150,19 @@ class PSAClient:
     def start_refresh_thread(self):
         if self.refresh_thread is None:
             self.__refresh_vehicle_info()
+
+    def stop(self):
+        """Stop the background work of a client that is being replaced (e.g. after a new login).
+
+        Otherwise its threads keep retrying with a refresh token the server already rejected.
+        """
+        self._stopped = True
+        if self.refresh_thread:
+            self.refresh_thread.cancel()
+        try:
+            self.remote_client.stop()
+        except Exception:  # pylint: disable=broad-except
+            logger.exception("stop remote client:")
 
     def get_vehicles(self):
         try:

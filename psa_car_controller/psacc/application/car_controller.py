@@ -80,6 +80,10 @@ class PSACarController(metaclass=Singleton):
         if self.args.config:
             self.config_name = self.args.config
         if path.isfile(self.config_name):
+            previous_client = getattr(self, "myp", None)
+            if previous_client is not None:
+                logger.info("stopping the previous client")
+                previous_client.stop()
             self.myp = PSAClient.load_config(name=self.config_name)
         elif self.args.web_conf:
             logger.error("No config file")

@@ -47,6 +47,13 @@ KEEPALIVE_PERIOD = 3600 * 8
 MQTT_REFUSED_CODES = (4, 5)
 # A rebuild runs start(), which also wakes the car (__keep_mqtt), so at most one per 30 minutes.
 MQTT_REBUILD_DELAY = 1800
+# When start() fails (PSA servers down or too slow), nothing else retries it: retry after 10 min, doubling
+# up to 2 h.
+MQTT_START_RETRY_MIN_DELAY = 600
+MQTT_START_RETRY_MAX_DELAY = 7200
+# Without a usable remote refresh token, each attempt asks for one of the 6 OTP codes of the day: wait longer
+# (3 attempts per day), so that there are codes left for the commands and for the user redoing the OTP step.
+MQTT_START_RETRY_OTP_DELAY = 3600 * 8
 
 
 class RemoteException(Exception):
@@ -76,6 +83,13 @@ class RemoteClient:
         self.remote_token_last_update: Optional[datetime] = None
         self.mqtt_refusals = 0
         self.mqtt_rebuilt_at: Optional[float] = None
+        self.start_retry_timer: Optional[threading.Timer] = None
+        self.start_retry_delay = MQTT_START_RETRY_MIN_DELAY
+        # One start or stop at a time. stop() changes the generation, so that a retry scheduled or running
+        # before it gives up instead of starting a second MQTT client next to the new one.
+        self._lifecycle_lock = threading.RLock()
+        self._start_generation = 0
+        self._otp_code_requested = False
 
     def __on_mqtt_connect(self, client, userdata, flags, result_code):  # pylint: disable=unused-argument
         # paho calls this for a refused sign-in too, followed by _on_mqtt_disconnect with the same code.
@@ -203,11 +217,23 @@ class RemoteClient:
                 logger.exception("on_mqtt_message:")
 
     def start(self):
+        with self._lifecycle_lock:
+            self.stop()  # drops the pending retry, and the client of a concurrent start() if there was one
+            self.start_retry_delay = MQTT_START_RETRY_MIN_DELAY
+            return self._start(self._start_generation)
+
+    def _start(self, generation):
         if self.load_otp():
             self.mqtt_client = mqtt.Client(clean_session=True, protocol=mqtt.MQTTv311)
             if environ.get("MQTT_LOG", "0") == "1":
                 self.mqtt_client.enable_logger(logger=logger)
-            if self._refresh_remote_token():
+            self._otp_code_requested = False
+            token_refreshed = self._refresh_remote_token()
+            if generation != self._start_generation:
+                logger.info("MQTT client start abandoned: stopped in the meantime")
+                return False
+            if token_refreshed:
+                self._otp_code_requested = False  # there is a remote token now: a retry needs no OTP code
                 # The refresh skips a token under MQTT_TOKEN_TTL old and then doesn't sign the new client in,
                 # so a client started soon after a refresh (as by a rebuild) was refused with rc 5.
                 self.mqtt_client.username_pw_set("IMA_OAUTH_ACCESS_TOKEN", self.remoteCredentials.access_token)
@@ -215,21 +241,56 @@ class RemoteClient:
                 self.mqtt_client.on_connect = self.__on_mqtt_connect
                 self.mqtt_client.on_message = self._on_mqtt_message
                 self.mqtt_client.on_disconnect = self._on_mqtt_disconnect
-                self.mqtt_client.connect(MQTT_SERVER, 8885, 60)
+                try:
+                    self.mqtt_client.connect(MQTT_SERVER, 8885, 60)
+                except OSError:
+                    logger.exception("Can't connect to the PSA MQTT server")
+                    self._schedule_start_retry(generation)
+                    return False
                 self.mqtt_client.loop_start()
                 self.__keep_mqtt()
+                self.start_retry_delay = MQTT_START_RETRY_MIN_DELAY
                 return self.mqtt_client.is_connected()
+            self._schedule_start_retry(generation)
         logger.error("Can't configure MQTT Client")
         return False
 
+    def _schedule_start_retry(self, generation):
+        if generation != self._start_generation:
+            return
+        if self._otp_code_requested:
+            delay = MQTT_START_RETRY_OTP_DELAY
+        else:
+            delay = self.start_retry_delay
+            self.start_retry_delay = min(self.start_retry_delay * 2, MQTT_START_RETRY_MAX_DELAY)
+        logger.info("retrying the MQTT client start in %d min", delay // 60)
+        self.start_retry_timer = threading.Timer(delay, self._retry_start, (generation,))
+        self.start_retry_timer.daemon = True
+        self.start_retry_timer.start()
+
+    def _retry_start(self, generation):
+        with self._lifecycle_lock:
+            if generation != self._start_generation:
+                return
+            try:
+                self._start(generation)
+            except Exception:  # pylint: disable=broad-except
+                logger.exception("Can't start the MQTT client")
+                self._schedule_start_retry(generation)
+
     def stop(self):
-        if self.mqtt_client:
-            logger.info("stop mqtt...")
-            self.mqtt_client.on_disconnect = None
-            self.mqtt_client.disconnect()
-        if self.update_thread:
-            self.update_thread.cancel()
-            self.update_thread.join(timeout=TIMEOUT_IN_S)
+        self._start_generation += 1  # before waiting for the lock: a retry holding it then gives up early
+        with self._lifecycle_lock:
+            if self.start_retry_timer is not None:
+                self.start_retry_timer.cancel()
+                self.start_retry_timer = None
+            if self.mqtt_client:
+                logger.info("stop mqtt...")
+                self.mqtt_client.on_disconnect = None
+                self.mqtt_client.disconnect()
+            if self.update_thread:
+                self.update_thread.cancel()
+                self.update_thread.join(timeout=TIMEOUT_IN_S)
 
     def __keep_mqtt(self):  # avoid token expiration
         if len(self.vehicles_list) > 0:
@@ -303,6 +364,7 @@ class RemoteClient:
                         logger.error("can't refresh_remote_token: %s\n Create a new one", data)
                         bad_remote_token = True
                 if bad_remote_token:
+                    self._otp_code_requested = True
                     otp_code = self.get_otp_code()
                     self._get_remote_access_token(otp_code)
                 self.remote_token_last_update = datetime.now()

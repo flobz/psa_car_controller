@@ -345,7 +345,11 @@ def finishOtp(n_clicks, code_pin, sms_code):  # pylint: disable=unused-argument
             otp_session = new_otp_session(sms_code.strip(), code_pin.strip(), app.myp.remote_client.otp)
             app.myp.remote_client.otp = otp_session
             app.myp.save_config()
-            if app.start_remote_control() is False:
+            started = app.start_remote_control()
+            if started is None:
+                return dbc.Alert("The SMS code and the PIN were accepted, but remote control is disabled in the "
+                                 "psacc options (--remote-disable).", color="info"), True
+            if started is False:
                 remote = app.myp.remote_client
                 return dbc.Alert(remote_start_error_text(remote.last_remote_error, remote.last_remote_error_kind),
                                  color="warning"), True

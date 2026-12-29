@@ -76,5 +76,5 @@ class TestStopReplacedClient(unittest.TestCase):
         client._stopped = False  # pylint: disable=protected-access
         client.stop()
         client.refresh_thread.cancel.assert_called_once()
-        client.remote_client.stop.assert_called_once()
+        client.remote_client.retire.assert_called_once()
         self.assertTrue(client._stopped)  # pylint: disable=protected-access

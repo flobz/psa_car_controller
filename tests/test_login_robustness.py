@@ -73,6 +73,26 @@ class TestRemoteErrors(unittest.TestCase):
         self.assertEqual("network", remote_client.last_remote_error_kind)
         self.assertIn(RemoteServerError.__name__, remote_client.last_remote_error)
 
+    def test_server_error_with_a_body_that_is_not_an_object_is_an_outage(self):
+        for remote_refresh_token in ("remote_refresh_token", None):
+            for body in ([], None):
+                with self.subTest(remote_refresh_token=remote_refresh_token, body=body):
+                    remote_client = self.refresh_with(503, body, remote_refresh_token)
+                    self.assertEqual("network", remote_client.last_remote_error_kind)
+
+    def test_failed_mqtt_connection_is_recorded_until_connected(self):
+        remote_client = get_remote_client()
+        remote_client.load_otp = MagicMock(return_value=True)
+        with mock.patch("psa_car_controller.psa.RemoteClient.mqtt.Client") as client:
+            client.return_value.connect.side_effect = TimeoutError("timed out")
+            with self.assertRaises(TimeoutError):
+                remote_client.start()
+        self.assertEqual("mqtt", remote_client.last_remote_error_kind)
+        self.assertIn("timed out", remote_client.last_remote_error)
+        remote_client.vehicles_list = []
+        remote_client._RemoteClient__on_mqtt_connect(MagicMock(), None, {}, 0)
+        self.assertIsNone(remote_client.last_remote_error)
+
     def test_rejected_otp_code_asks_for_the_otp_step(self):
         remote_client = self.refresh_with(400, {"error": "invalid_grant"}, None)
         self.assertEqual("otp", remote_client.last_remote_error_kind)
@@ -86,6 +106,42 @@ class TestStop(unittest.TestCase):
         with mock.patch("psa_car_controller.psa.RemoteClient.threading.Timer") as timer:
             remote_client._RemoteClient__keep_mqtt()
         timer.assert_not_called()
+
+    def start_and_retire_during(self, step):
+        """Start a client that another one replaces during the given step; returns its MQTT client mock."""
+        remote_client = get_remote_client()
+        remote_client.vehicles_list = [SimpleNamespace(vin="vin")]
+
+        def retire(*_args, **_kwargs):
+            remote_client.retire()
+            return True
+
+        steps = {"load_otp": MagicMock(return_value=True), "_refresh_remote_token": MagicMock(return_value=True),
+                 "wakeup": MagicMock()}
+        if step in steps:
+            steps[step].side_effect = retire
+        for name, step_mock in steps.items():
+            setattr(remote_client, name, step_mock)
+        with mock.patch("psa_car_controller.psa.RemoteClient.mqtt.Client") as client, \
+                mock.patch("psa_car_controller.psa.RemoteClient.threading.Timer") as timer:
+            if step == "connect":
+                client.return_value.connect.side_effect = retire
+            self.assertFalse(remote_client.start())
+            self.assertFalse(remote_client.start())  # e.g. a pending rebuild
+        self.assertEqual(timer.return_value.start.call_count, timer.return_value.cancel.call_count)
+        return client.return_value
+
+    def test_client_retired_before_the_connection_does_not_connect(self):
+        for step in ("load_otp", "_refresh_remote_token"):
+            with self.subTest(step=step):
+                self.start_and_retire_during(step).connect.assert_not_called()
+
+    def test_client_retired_while_connecting_is_disconnected(self):
+        for step in ("connect", "wakeup"):
+            with self.subTest(step=step):
+                client = self.start_and_retire_during(step)
+                client.connect.assert_called_once()
+                self.assertEqual("disconnect", client.method_calls[-1][0])
 
     def test_refresh_pass_is_dropped_when_stopped_while_rearming(self):
         client = PSAClient.__new__(PSAClient)
@@ -160,6 +216,9 @@ class TestCarController(unittest.TestCase):
 
 class TestRemoteStartErrorText(unittest.TestCase):
     def test_tells_whether_there_is_something_to_redo(self):
-        self.assertIn("no need to redo", remote_start_error_text("ReadTimeout", "network"))
+        for error, kind in (("ReadTimeout", "network"), ("timed out", "mqtt"), ("wait", "rate_limit"), (None, None)):
+            text = remote_start_error_text(error, kind)
+            self.assertIn("No need to redo", text)
+            self.assertIn("restart psacc", text)
         self.assertIn("step 1", remote_start_error_text("account token refresh failed", "account"))
-        self.assertIn("redo this step", remote_start_error_text(None, None))
+        self.assertIn("new SMS", remote_start_error_text("NOK", "otp"))

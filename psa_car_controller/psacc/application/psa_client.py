@@ -179,7 +179,7 @@ class PSAClient:
         if self.refresh_thread:
             self.refresh_thread.cancel()
         try:
-            self.remote_client.stop()
+            self.remote_client.retire()
         except Exception:  # pylint: disable=broad-except
             logger.exception("stop remote client:")
 

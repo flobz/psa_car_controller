@@ -24,11 +24,12 @@ def error_text(error: Exception) -> str:
 def remote_start_error_text(error: Optional[str], kind: Optional[str]) -> str:
     """The OTP step succeeded but the remote control did not start: is there something to redo?"""
     text = f"The SMS code and the PIN were accepted, but remote control could not start: {error or 'see the log'}. "
-    if kind in ("network", "rate_limit"):
-        return text + "This comes from the PSA servers or from too many attempts: no need to redo this step."
     if kind == "account":
         return text + "Check the account login (step 1)."
-    return text + "If it persists, redo this step with a new SMS."
+    if kind == "otp":
+        return text + "If it persists, redo this step with a new SMS."
+    return text + ("No need to redo this step: if remote control is still not connected in a while (see the status "
+                   "above), restart psacc.")
 
 
 def extract_oauth_code(value: str) -> str:

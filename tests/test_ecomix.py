@@ -44,6 +44,10 @@ class TestEcomixFrance(unittest.TestCase):
         self.assertIn("dateDeb=15/12/2026&dateFin=16/12/2026", self.url)
 
     def test_clock_changes(self):
+        # 2:15 summer time to 2:00 winter time: quarters 9 to 11
+        self.assertEqual((9 + 10 + 11) / 3,
+                         self.get_co2(datetime(2026, 10, 25, 0, 15), datetime(2026, 10, 25, 1, 0),
+                                      ("2026-10-25", 96)))
         # 2:15 to 3:00 summer time, then 2:00 to 2:20 winter time: quarters 9 to 11, then 8 and 9
         self.assertEqual((9 + 10 + 11 + 8 + 9) / 5,
                          self.get_co2(datetime(2026, 10, 25, 0, 15), datetime(2026, 10, 25, 1, 20),

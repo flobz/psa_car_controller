@@ -2,11 +2,16 @@ import json
 import os
 import unittest
 from configparser import ConfigParser
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 from psa_car_controller.common.mylogger import my_logger
 
-from psa_car_controller.psacc.repository.config_repository import ConfigRepository
+from psa_car_controller.psacc.repository.config_repository import (
+    ConfigRepository,
+    ElectricityPriceConfig,
+    Hour,
+)
 
 
 class TestUnit(unittest.TestCase):
@@ -48,6 +53,25 @@ night hour end = 4h42
         expected_result = ConfigRepository.config_file_to_dto(ConfigRepository.get_default_config())
         self.assertEqual(result, expected_result)
 
+    def test_get_instant_price_without_complete_night_config(self):
+        test_date = datetime(2026, 1, 1, 23, 0, tzinfo=timezone.utc)
+        cases = [
+            ("all_none", None, None, None),
+            ("missing_night_price", None, Hour.validate("22h00"), Hour.validate("6h00")),
+            ("missing_night_hour_start", 0.10, None, Hour.validate("6h00")),
+            ("missing_night_hour_end", 0.10, Hour.validate("22h00"), None),
+        ]
+
+        for name, night_price, night_hour_start, night_hour_end in cases:
+            with self.subTest(name=name):
+                config = ElectricityPriceConfig(
+                    day_price=0.25,
+                    night_price=night_price,
+                    night_hour_start=night_hour_start,
+                    night_hour_end=night_hour_end,
+                )
+                self.assertEqual(config.get_instant_price(test_date), 0.25)
+
     @patch("psa_car_controller.psacc.repository.config_repository.ConfigRepository._write")
     def test_read_invalid_hour(self, mock_write):
         conf = ConfigRepository.config_file_to_dto(ConfigRepository.get_default_config())
@@ -58,3 +82,4 @@ night hour end = 4h42
 if __name__ == '__main__':
     my_logger(handler_level=os.environ.get("DEBUG_LEVEL", 20))
     unittest.main()
+
